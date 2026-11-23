@@ -1,6 +1,6 @@
 # AnnI
 
-**AnnI** (`./anni`) is a neural network written from scratch in **C**. It started as a single neuron and grew into a **Transformer language model** you can chat with, without any machine-learning framework.
+**AnnI** (`./anni`) is a neural network written from scratch in **C**. It started as a single neuron and grew into a **Transformer language model** you can chat with, without any machine-learning framework. The name is a pun on **ANN** (artificial neural network) and **AI**.
 
 ## Status
 
