@@ -521,7 +521,7 @@ What ChatGPT-class systems need **in code**, ordered so each section can ship as
 
 ### Dream updates: learning after training
 
-The model changes its own weights after training: per request on a throwaway adapter, and offline in a gated "night" that replays the day. Repeated on its own output, it is a slow, checked form of recursive self-improvement. Design: [docs/dream-updates.md](docs/dream-updates.md).
+The model changes its own weights after training: per request on a throwaway adapter, and offline in a gated "night" that replays the day, into an adapter or merged into the weights themselves. Repeated on its own output, it is a slow, checked form of recursive self-improvement. Design: [docs/dream-updates.md](docs/dream-updates.md).
 
 - [ ] **DRM1** LoRA-style adapters on chosen matrices: train, save, load, merge into the base, delete
 - [ ] **DRM2** Test-time training: a few steps on the current context into a fresh adapter, answer, discard
@@ -531,6 +531,8 @@ The model changes its own weights after training: per request on a throwaway ada
 - [ ] **DRM6** Gate: held-out bits per byte, HellaSwag, `qbench/`, `taskbench/` must not regress and a probe built from the episodes must improve, else roll back; every night logged
 - [ ] **DRM7** Repeated nights (the self-improvement loop): periodic merge into a new base, held-out sets the dreams never read, refreshed over time
 - [ ] **DRM8** Fast-weight memory layer (Titans / TTT-layer style) that learns the context in the forward pass
+- [ ] **DRM9** Merge into the weights: fold an accepted adapter into the base, or write the night directly into chosen matrices (FFN of a few blocks), with a per-night snapshot for rollback
+- [ ] **DRM10** Context consolidation (Cortex-style): imagined future questions answered with the context, distilled into a delta so the gain stays without the context; several deltas combined by weighted sum, gated together
 
 ## Target
 
