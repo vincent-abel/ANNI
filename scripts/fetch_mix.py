@@ -14,7 +14,7 @@ Sources (open, no login):
 
 Output (never vendored, see .gitignore):
   data/raw/...               downloaded parquet, reused on re-runs
-  data/mix_web.txt           train documents, one blank line between them
+  data/mix_web.txt           train documents, each followed by DOC_SEP
                              (documents keep their own blank lines)
   data/mix_code.txt
   data/mix_val_web.txt       every --val-every-th document, held out
@@ -40,6 +40,9 @@ CODE_URL = (HF + "/codeparrot/github-code-clean/resolve/refs%2Fconvert%2Fparquet
 CODE_LANGS = ("Python", "C", "C++", "JavaScript")
 PERMISSIVE = {"mit", "apache-2.0", "bsd-3-clause", "bsd-2-clause", "isc"}
 MAX_CODE_BYTES = 100_000
+# Ends every document. clean() removes it from the text, so it marks real
+# boundaries only; pretok_ids turns it into VOCAB_EOS.
+DOC_SEP = "\x1e"
 
 
 def download(url: str, dest: Path) -> Path:
@@ -49,7 +52,9 @@ def download(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
     print(f"fetch_mix: {url}", flush=True)
-    with urllib.request.urlopen(url) as r, open(part, "wb") as f:
+    # The default Python-urllib agent is served several times slower.
+    req = urllib.request.Request(url, headers={"User-Agent": "anni-fetch/1.0"})
+    with urllib.request.urlopen(req) as r, open(part, "wb") as f:
         while chunk := r.read(1 << 20):
             f.write(chunk)
     os.replace(part, dest)
@@ -58,7 +63,7 @@ def download(url: str, dest: Path) -> Path:
 
 def clean(text: str) -> str:
     """Keep inner blank lines (paragraphs, code layout); trim the ends."""
-    return text.replace("\r\n", "\n").strip("\n")
+    return text.replace("\r\n", "\n").replace(DOC_SEP, "").strip("\n")
 
 
 class Sink:
@@ -78,7 +83,9 @@ class Sink:
         self.docs += 1
         out = self.val if self.docs % self.val_every == 0 else self.train
         out.write(text)
-        out.write("\n\n")
+        out.write(DOC_SEP)
+        # + 2 as with the old blank-line separator: a rerun stops where the
+        # first run stopped and selects the same documents.
         self.bytes += len(text.encode("utf-8")) + 2
 
     def close(self) -> None:

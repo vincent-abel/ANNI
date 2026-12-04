@@ -1,11 +1,18 @@
 /*
 ** Encode a UTF-8 file with a BPE vocab → packed int32 LE ids.
 ** Usage: pretok_ids VOCAB.txt TEXT.txt OUT.bin [max_bytes]
+**
+** A 0x1E byte (DOC_SEP in scripts/fetch_mix.py) ends a document: the text
+** on each side is encoded apart and the byte becomes VOCAB_EOS. A file
+** without it is encoded as one text, as before.
 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "bpe.h"
+#include "vocab.h"
+
+#define DOC_SEP	0x1E
 
 int main(int argc, char **argv)
 {
@@ -16,6 +23,11 @@ int main(int argc, char **argv)
 	char *buf;
 	int *ids;
 	int n;
+	int k;
+	long docs;
+	char *p;
+	char *end;
+	char *sep;
 	size_t wrote;
 
 	if (argc < 4) {
@@ -57,7 +69,32 @@ int main(int argc, char **argv)
 	}
 	fclose(fp);
 	buf[cap] = '\0';
-	n = bpe_encode_n(tok, buf, (size_t)cap, ids, (int)cap);
+	/* Every id covers at least one byte and every separator one EOS, so cap ids fit. */
+	n = 0;
+	docs = 0;
+	p = buf;
+	end = buf + cap;
+	while (p < end) {
+		sep = memchr(p, DOC_SEP, (size_t)(end - p));
+		if (!sep)
+			sep = end;
+		if (sep > p) {
+			k = bpe_encode_n(tok, p, (size_t)(sep - p), ids + n, (int)(cap - n));
+			if (k < 0) {
+				fprintf(stderr, "encode failed at byte %ld\n", (long)(p - buf));
+				free(buf);
+				free(ids);
+				bpe_free(&tok);
+				return 1;
+			}
+			n += k;
+		}
+		if (sep < end) {
+			ids[n++] = VOCAB_EOS;
+			docs++;
+		}
+		p = sep + 1;
+	}
 	free(buf);
 	bpe_free(&tok);
 	if (n < 2) {
@@ -78,6 +115,6 @@ int main(int argc, char **argv)
 		fprintf(stderr, "short write\n");
 		return 1;
 	}
-	fprintf(stderr, "wrote %d ids -> %s\n", n, argv[3]);
+	fprintf(stderr, "wrote %d ids, %ld documents -> %s\n", n, docs, argv[3]);
 	return 0;
 }

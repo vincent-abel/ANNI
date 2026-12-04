@@ -18,7 +18,7 @@ among the new files.
 
 Output (gitignored):
   data/raw/github-code-full/  downloaded shards, reused on re-runs
-  data/code2.txt              one blank line between documents
+  data/code2.txt              each document followed by DOC_SEP (fetch_mix.py)
   data/web2.txt               same, prose
   data/fr2.txt, data/fr2_val.txt   same, French
   data/code2.SOURCE, data/web2.SOURCE, data/fr2.SOURCE
@@ -35,8 +35,8 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from fetch_mix import (CODE_LANGS, HF, MAX_CODE_BYTES, PERMISSIVE, WEB_URL, Sink, clean,
-                       download, rows)
+from fetch_mix import (CODE_LANGS, DOC_SEP, HF, MAX_CODE_BYTES, PERMISSIVE, WEB_URL, Sink,
+                       clean, download, rows)
 
 ROOT = Path(__file__).resolve().parents[1]
 SHARDS = 880
@@ -70,7 +70,7 @@ def fetch_web(raw: Path, out_path: Path, first: int, count: int) -> tuple[int, i
                 if not text:
                     continue
                 out.write(text)
-                out.write("\n\n")
+                out.write(DOC_SEP)
                 docs += 1
                 size += len(text.encode("utf-8", "surrogatepass")) + 2
             print(f"fetch_code: web {docs} docs, {size / 1e9:.2f} GB", flush=True)
@@ -129,7 +129,7 @@ def fetch_code(data: Path, target_gb: float, prefetch: int) -> None:
                     continue
                 seen.add(d)
                 out.write(text)
-                out.write("\n\n")
+                out.write(DOC_SEP)
                 size += len(text.encode("utf-8", "surrogatepass")) + 2
                 kept[r["language"]] = kept.get(r["language"], 0) + 1
             used += 1
