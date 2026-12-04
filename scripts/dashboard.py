@@ -11,9 +11,18 @@ With --export FILE, write the page as one self-contained file for an artifact
 panel: it polls this server when it can reach it, else shows the embedded
 snapshot.
 
-Read-only. Host and port come from dashboard.local.json, else dashboard.json;
-ANNI_DASH_HOST and ANNI_DASH_PORT override them. No authentication, so keep
-the host on a private interface.
+Run controls: Pause / Resume, Save now, Stop and Restart send signals to the
+`anni lm train` process inside the tmux session (see main.c: SIGUSR2 toggles
+the pause, SIGUSR1 saves, SIGTERM saves and stops with exit status 3).
+Restart stops the trainer, waits for its save, then runs the driver
+scripts/SESSION.sh (or --driver), which resumes from the checkpoint. The
+control requests need the X-Anni-Control header, which a page of another
+site cannot send without a CORS preflight that this server never answers.
+
+Host and port come from dashboard.local.json, else dashboard.json;
+ANNI_DASH_HOST and ANNI_DASH_PORT override them. No authentication: anyone
+who can reach the page can pause or stop the run, so keep the host on a
+private interface.
 """
 from __future__ import annotations
 
@@ -22,6 +31,7 @@ import http.server
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -58,6 +68,9 @@ RESUME = re.compile(rb"\[([\d-]+ [\d:]+)\] resuming epoch \d+ at window (\d+)/")
 TESTS = ROOT / "logs/run555m/tests"	# samples of scripts/run555m_checks.py
 HELLASWAG = ROOT / "logs/run555m/hellaswag.jsonl"	# one bench result per line
 TRAIN_ARGS = re.compile(rb"batch=(\d+) grad_accum=(\d+) lr=(\S+) window=(\d+)")
+PAUSED = re.compile(rb"\] paused$")
+UNPAUSED = re.compile(rb"\] (resumed|stop requested while paused|lm train starting)$")
+STOP_WAIT = 1800	# seconds Restart waits for the trainer's last save
 
 
 def step_slug(name: str) -> str:
@@ -156,6 +169,8 @@ class Log:
         self.lines: list[str] = []
         self.current = ""
         self.args: tuple | None = None
+        self.paused = False	# the trainer said "paused" and not "resumed" since
+        self.saved = ""	# the last "saved checkpoint" line
         self.lock = threading.Lock()
 
     def line(self, raw: bytes) -> None:
@@ -166,6 +181,12 @@ class Log:
         r = RESUME.search(raw)
         if r:
             self.resume(r[1].decode(), int(r[2]) * self.window)
+        if PAUSED.search(raw):
+            self.paused = True
+        elif UNPAUSED.search(raw):
+            self.paused = False
+        if b"saved checkpoint" in raw:
+            self.saved = raw.decode("utf-8", "replace").strip()
         if not m:
             text = raw.decode("utf-8", "replace").strip()
             if text:
@@ -235,7 +256,8 @@ class Log:
                     "recent": list(self.recent),
                     "resumes": list(self.resumes),
                     "run": run_params(self.args, last.get("total_tokens", 0)),
-                    "log": self.lines + [self.current]}
+                    "log": self.lines + [self.current],
+                    "paused": self.paused, "saved": self.saved}
 
 
 def run(cmd: list[str]) -> str:
@@ -281,6 +303,112 @@ def hellaswag_rows() -> list[dict]:
     return [json.loads(line) for line in HELLASWAG.read_text(encoding="utf-8").splitlines()]
 
 
+def children() -> dict[int, list[int]]:
+    """Child pids of every process, from /proc."""
+    kids: dict[int, list[int]] = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            text = stat.read_text()
+        except OSError:
+            continue
+        ppid = int(text[text.rindex(")") + 2:].split()[1])
+        kids.setdefault(ppid, []).append(int(stat.parent.name))
+    return kids
+
+
+class Control:
+    """Pause, save, stop and restart the trainer of one tmux session."""
+
+    def __init__(self, session: str, driver: Path, log: Log):
+        self.session = session
+        self.driver = driver
+        self.log = log
+        self.pid = 0
+        self.pause_sent = False	# SIGUSR2 toggles: our own count is the truth
+        self.busy = ""	# what Restart is doing, shown on the page
+        self.lock = threading.Lock()
+
+    def trainer(self) -> int:
+        """Pid of `anni lm train` under the session's panes, or 0."""
+        panes = run(["tmux", "list-panes", "-s", "-t", f"={self.session}",
+                     "-F", "#{pane_pid}"]).split()
+        kids = children()
+        todo = [int(p) for p in panes if p.isdigit()]
+        while todo:
+            pid = todo.pop()
+            try:
+                argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if Path(argv[0].decode(errors="replace")).name == "anni" \
+                    and argv[1:3] == [b"lm", b"train"]:
+                return pid
+            todo += kids.get(pid, [])
+        return 0
+
+    def state(self) -> dict:
+        with self.lock:
+            pid = self.trainer()
+            if pid != self.pid:	# first sight of this trainer: trust its log
+                self.pid, self.pause_sent = pid, bool(pid) and self.log.paused
+            return {"running": bool(pid), "pausing": self.pause_sent,
+                    "busy": self.busy, "driver": self.driver.exists()}
+
+    def signal(self, sig: int) -> str:
+        pid = self.trainer()
+        if not pid:
+            return "no trainer running"
+        os.kill(pid, sig)
+        return ""
+
+    def act(self, action: str) -> str:
+        """Do ACTION; returns an error message, or "" when done or started."""
+        with self.lock:
+            if self.busy:
+                return f"busy: {self.busy}"
+            if action in ("pause", "resume"):
+                if self.pause_sent == (action == "pause"):
+                    return ""
+                err = self.signal(signal.SIGUSR2)
+                if not err:
+                    self.pause_sent = action == "pause"
+                return err
+            if action == "save":
+                return self.signal(signal.SIGUSR1)
+            if action == "stop":
+                return self.signal(signal.SIGTERM)
+            if action == "restart":
+                if not self.driver.exists():
+                    return f"no driver {self.driver.name}"
+                self.busy = "stopping the trainer"
+                threading.Thread(target=self.restart, daemon=True).start()
+                return ""
+        return f"unknown action {action}"
+
+    def restart(self) -> None:
+        try:
+            pid = self.trainer()
+            if pid:
+                os.kill(pid, signal.SIGTERM)
+                end = time.time() + STOP_WAIT
+                while Path(f"/proc/{pid}").exists() and time.time() < end:
+                    time.sleep(1)
+                if Path(f"/proc/{pid}").exists():
+                    raise RuntimeError("the trainer did not stop")
+            self.busy = "waiting for the tmux session to close"
+            end = time.time() + 60
+            while subprocess.run(["tmux", "has-session", "-t", f"={self.session}"],
+                                 capture_output=True).returncode == 0:
+                if time.time() > end:
+                    raise RuntimeError(f"tmux session {self.session} still open")
+                time.sleep(1)
+            self.busy = "starting the driver"
+            subprocess.run([str(self.driver)], cwd=ROOT, capture_output=True, timeout=60)
+            self.busy = ""
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
+            self.busy = f"restart failed: {e}"
+
+
 def snapshot(log: Log, session: str) -> dict:
     log.update()
     state = log.state()
@@ -295,7 +423,7 @@ def snapshot(log: Log, session: str) -> dict:
     return state
 
 
-def make_handler(log: Log, session: str, page: bytes):
+def make_handler(log: Log, session: str, page: bytes, control: Control):
     class Handler(http.server.BaseHTTPRequestHandler):
         def send(self, body: bytes, kind: str) -> None:
             self.send_response(200)
@@ -311,10 +439,19 @@ def make_handler(log: Log, session: str, page: bytes):
             if self.path == "/":
                 self.send(page, "text/html; charset=utf-8")
             elif self.path == "/state":
-                self.send(json.dumps(snapshot(log, session)).encode(),
-                          "application/json")
+                state = snapshot(log, session)
+                state["control"] = control.state()
+                self.send(json.dumps(state).encode(), "application/json")
             else:
                 self.send_error(404)
+
+        def do_POST(self) -> None:
+            action = self.path.removeprefix("/control/")
+            if action == self.path or self.headers.get("X-Anni-Control") != "1":
+                self.send_error(403)
+                return
+            err = control.act(action)
+            self.send(json.dumps({"ok": not err, "error": err}).encode(), "application/json")
 
         def log_message(self, *args) -> None:
             pass
@@ -373,11 +510,23 @@ nav a.on { color:var(--ink); font-weight:600; border-bottom-color:var(--series);
 .steps td:first-child { font-weight:500; white-space:nowrap; } .steps .say { color:var(--ink2); }
 .steps .num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
 .steps th:last-child, .steps td:last-child { padding-right:0; }
+.controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.controls button { font:inherit; font-size:14px; padding:6px 14px; border-radius:6px; cursor:pointer;
+  background:var(--surface); color:var(--ink); border:1px solid var(--line); }
+.controls button:hover:not(:disabled) { border-color:var(--ink2); }
+.controls button:disabled { opacity:.45; cursor:default; }
+.controls .stop { color:var(--trend); }
+#ctlstate { font-weight:600; } #ctlmsg { color:var(--ink2); font-size:13px; flex-basis:100%; }
 .two { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:14px; }
 </style></head><body><main>
 <header><h1>ANNI 555M training</h1><div id="status">connecting</div></header>
 <nav id="tabs"><a href="#">Live</a><a href="#history">History</a><a href="#hellaswag">HellaSwag</a></nav>
 <div id="live" class="view">
+<section class="card" id="ctl" hidden><div class="controls">
+<span id="ctlstate">-</span>
+<button id="bpause">Pause</button><button id="bsave">Save now</button>
+<button id="bstop" class="stop">Stop</button><button id="brestart">Restart</button>
+<span id="ctlmsg"></span></div></section>
 <section class="card"><div id="params" class="params"></div></section>
 <section class="card"><h2 id="pct">Progress</h2><div class="bar"><i id="fill"></i></div></section>
 <section class="tiles">
@@ -563,16 +712,43 @@ function show(s, label) {
       $("tflops").textContent = p.tflops.toFixed(1); $("tokens").textContent = p.tokens.toLocaleString("en-US"); }
     if (g.total) { $("vram").textContent = (g.used / 1024).toFixed(1) + " / " + (g.total / 1024).toFixed(1) + " GiB";
       $("gpu").textContent = Math.round(g.util) + "%, " + Math.round(g.temp) + " °C"; }
-    steps(s);
+    steps(s); controls(s);
     follow($("pane"), s.pane || "(no tmux session)"); follow($("log"), s.log.join("\n"));
     if (s.points.length !== pts.length || s.resumes.length !== resumes.length ||
         s.recent.at(-1)?.[0] !== recent.at(-1)?.[0]) { pts = s.points; recent = s.recent; resumes = s.resumes; draw(); }
 }
+let ctlNote = "";
+function controls(s) {
+  const c = s.control; if (!c || SNAPSHOT) return; $("ctl").hidden = false;
+  const paused = s.paused && c.running, pausing = c.pausing && !s.paused && c.running;
+  $("ctlstate").textContent = c.busy ? "Restarting" : !c.running ? "Stopped" : paused ? "Paused"
+    : pausing ? "Pausing at the next step" : c.pausing === false && s.paused ? "Resuming" : "Running";
+  $("bpause").textContent = c.pausing ? "Resume" : "Pause";
+  $("bpause").disabled = $("bsave").disabled = $("bstop").disabled = !c.running || !!c.busy;
+  $("brestart").disabled = !c.driver || !!c.busy;
+  $("brestart").textContent = c.running ? "Restart" : "Start";
+  $("ctlmsg").textContent = c.busy || ctlNote || (s.saved ? "Last save: " + s.saved : "");
+}
+async function act(action, ask) {
+  if (ask && !confirm(ask)) return;
+  ctlNote = "";
+  try { const r = await (await fetch(BASE + "/control/" + action, {method: "POST",
+      headers: {"X-Anni-Control": "1"}})).json(); ctlNote = r.ok ? "" : r.error; }
+  catch (e) { ctlNote = "request failed"; }
+  tickNow();
+}
+$("bpause").onclick = () => act($("bpause").textContent === "Pause" ? "pause" : "resume");
+$("bsave").onclick = () => act("save");
+$("bstop").onclick = () => act("stop", "Stop the run? It saves a checkpoint at the next step and exits; Start resumes from it.");
+$("brestart").onclick = () => act("restart", $("brestart").textContent === "Start" ? null
+  : "Restart the run? It saves, stops, then starts the driver again, which resumes from the checkpoint.");
+let timer = 0;
+function tickNow() { clearTimeout(timer); tick(); }
 async function tick() {
   try { show(await (await fetch(BASE + "/state")).json(), "live, updated"); }
   catch (e) { if (SNAPSHOT) show(SNAPSHOT, "live server unreachable, snapshot of");
     else $("status").textContent = "disconnected"; }
-  setTimeout(tick, 2000);
+  timer = setTimeout(tick, 2000);
 }
 addEventListener("resize", draw); addEventListener("hashchange", route); draw(); tick();
 </script></body></html>
@@ -584,6 +760,8 @@ def main() -> int:
     ap.add_argument("--session", default="run555m")
     ap.add_argument("--log", default=str(ROOT / "logs/run555m/pretrain.log"))
     ap.add_argument("--window", type=int, default=256)
+    ap.add_argument("--driver", help="run script that Restart starts "
+                    "(default scripts/SESSION.sh)")
     ap.add_argument("--export", help="write a self-contained page and exit")
     ap.add_argument("--print-url", action="store_true", help="print the page URL and exit")
     args = ap.parse_args()
@@ -599,7 +777,8 @@ def main() -> int:
             'const BASE = "", SNAPSHOT = null;',
             f"const BASE = {base}, SNAPSHOT = {data};"), encoding="utf-8")
         return 0
-    handler = make_handler(log, args.session, PAGE.encode())
+    driver = Path(args.driver) if args.driver else ROOT / "scripts" / f"{args.session}.sh"
+    handler = make_handler(log, args.session, PAGE.encode(), Control(args.session, driver, log))
     server = http.server.ThreadingHTTPServer((cfg["host"], cfg["port"]), handler)
     print(f"dashboard: http://{cfg['host']}:{cfg['port']}/", flush=True)
 

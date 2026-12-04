@@ -62,6 +62,7 @@ static void fill_throughput(train_progress *tp, long tokens_done, double elapsed
 static train_progress_fn g_progress_fn;
 static void *g_progress_ud;
 static train_control *g_train_ctl;
+static int g_train_stopped;	/* last run ended early on quit_save */
 static int g_warmup_steps;
 static int g_decay_steps;
 static int g_sched_from;
@@ -84,6 +85,8 @@ static int g_compute_prec;
 static int g_bench_prof;		/* lm bench --profile */
 static double g_phase_ms[3];	/* fwd, loss, bwd of the last body */
 
+static void dbg_stamp(const char *msg);
+
 void lm_train_set_progress(train_progress_fn fn, void *userdata)
 {
 	g_progress_fn = fn;
@@ -93,6 +96,11 @@ void lm_train_set_progress(train_progress_fn fn, void *userdata)
 void lm_train_set_control(train_control *ctl)
 {
 	g_train_ctl = ctl;
+}
+
+int lm_train_stopped(void)
+{
+	return g_train_stopped;
 }
 
 double lm_train_step_lr(double base_lr, int step)
@@ -129,10 +137,6 @@ static void emit_progress(const train_progress *p)
 		g_progress_fn(p, g_progress_ud);
 }
 
-/*
-** While paused, keep calling the progress callback so the TUI can drain keys.
-** Returns 1 if quit_save was requested.
-*/
 static void train_sleep_ms(int ms)
 {
 	struct timespec ts;
@@ -144,23 +148,13 @@ static void train_sleep_ms(int ms)
 	nanosleep(&ts, NULL);
 }
 
-static int train_poll_control(train_progress *p)
-{
-	if (!g_train_ctl)
-		return 0;
-	while (g_train_ctl->pause && !g_train_ctl->quit_save) {
-		if (p) {
-			p->event = TRAIN_EV_STEP;
-			p->lr = lm_train_step_lr(p->lr, p->adam_t);
-			emit_progress(p);
-		}
-		train_sleep_ms(50);
-	}
-	return g_train_ctl->quit_save != 0;
-}
-
+/*
+** save_now: EPOCHS_DONE full epochs, then STEP windows of the next one, as the
+** timed --ckpt-minutes save stores them, so a resume continues where the save
+** was taken.
+*/
 static int train_maybe_save(lm *model, lm_adam *opt, const char *ckpt_path,
-	int epoch_num, train_progress *p)
+	int epochs_done, int step, train_progress *p)
 {
 	char msg[160];
 
@@ -168,11 +162,13 @@ static int train_maybe_save(lm *model, lm_adam *opt, const char *ckpt_path,
 	    || !opt)
 		return 0;
 	g_train_ctl->save_now = 0;
-	if (lm_save_checkpoint(model, opt, epoch_num, 0, ckpt_path) != 0)
+	if (lm_save_checkpoint(model, opt, epochs_done, step, ckpt_path) != 0)
 		return -1;
+	snprintf(msg, sizeof(msg), "saved checkpoint %s on request (epoch %d, "
+	    "window %d)", ckpt_path, epochs_done + 1, step);
+	if (!g_progress_fn)
+		dbg_stamp(msg);
 	if (p) {
-		snprintf(msg, sizeof(msg), "saved checkpoint %s (epoch %d)",
-		    ckpt_path, epoch_num);
 		p->event = TRAIN_EV_SAVE;
 		p->msg = msg;
 		p->ckpt_path = ckpt_path;
@@ -180,6 +176,44 @@ static int train_maybe_save(lm *model, lm_adam *opt, const char *ckpt_path,
 		p->msg = NULL;
 	}
 	return 0;
+}
+
+/*
+** Between steps: serve save_now, wait while paused (saving there too, and
+** calling the progress callback so the TUI can drain keys). Returns 1 when a
+** stop was requested, -1 when a save failed, else 0.
+*/
+static int train_control_point(lm *model, lm_adam *opt, const char *ckpt_path,
+	int epochs_done, int step, train_progress *p)
+{
+	int paused;
+
+	if (!g_train_ctl)
+		return 0;
+	paused = 0;
+	for (;;) {
+		if (train_maybe_save(model, opt, ckpt_path, epochs_done, step,
+		    p) != 0)
+			return -1;
+		if (!g_train_ctl->pause || g_train_ctl->quit_save)
+			break;
+		if (!paused && !g_progress_fn)
+			dbg_stamp("paused");
+		paused = 1;
+		while (g_train_ctl->pause && !g_train_ctl->quit_save
+		    && !g_train_ctl->save_now) {
+			if (p) {
+				p->event = TRAIN_EV_STEP;
+				p->lr = lm_train_step_lr(p->lr, p->adam_t);
+				emit_progress(p);
+			}
+			train_sleep_ms(50);
+		}
+	}
+	if (paused && !g_progress_fn)
+		dbg_stamp(g_train_ctl->quit_save ? "stop requested while paused"
+		    : "resumed");
+	return g_train_ctl->quit_save != 0;
 }
 
 /* Wall time — clock() freezes while waiting on CUDA. */
@@ -1189,6 +1223,7 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 			while (idx < nw) {
 				double step_lr;
 				double elapsed;
+				int ctl;
 
 				tp.epoch = ep;
 				tp.epoch_done = idx;
@@ -1205,12 +1240,13 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 				    ? 1000.0 * elapsed / (double)tokens_done
 				    : -1.0;
 				fill_throughput(&tp, tokens_done, elapsed);
-				if (train_poll_control(&tp)) {
+				ctl = train_control_point(model, opt, ckpt_path,
+				    epoch_base + ep, idx, &tp);
+				if (ctl > 0) {
 					quit = 1;
 					break;
 				}
-				if (train_maybe_save(model, opt, ckpt_path,
-				    epoch_base + ep + 1, &tp) != 0) {
+				if (ctl < 0) {
 					lm_weights_ensure_host(model);
 					lm_weights_host_dirty(model);
 					free(order);
@@ -1420,6 +1456,36 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 					quit = 1;
 					break;
 				}
+			}
+			/*
+			** Stopped on request inside the epoch: store the window
+			** reached, as the timed save does, and skip the epoch end,
+			** which would mark the epoch done.
+			*/
+			if (quit && idx < nw) {
+				g_train_stopped = 1;
+				if (ckpt_path && lm_save_checkpoint(model, opt,
+				    epoch_base + ep, idx, ckpt_path) != 0) {
+					dbg_stamp("stop: checkpoint save failed");
+					lm_weights_ensure_host(model);
+					lm_weights_host_dirty(model);
+					free(order);
+					pack_ctx_free(&pk);
+					return -1.0;
+				}
+				snprintf(msg, sizeof(msg), "stopped on request; saved "
+				    "checkpoint %s (epoch %d, window %d/%d)",
+				    ckpt_path ? ckpt_path : "(none)",
+				    epoch_base + ep + 1, idx, nw);
+				if (g_progress_fn) {
+					tp.event = TRAIN_EV_SAVE;
+					tp.msg = msg;
+					emit_progress(&tp);
+					tp.msg = NULL;
+				} else {
+					dbg_stamp(msg);
+				}
+				break;
 			}
 			/*
 			** Epoch boundary: keep live train-CE EMA in `last`;
@@ -1682,6 +1748,7 @@ double lm_train_stream(lm *model, text_stream *train, lm_adam *opt,
 			ep_t0 = wall_sec();
 			while (!done) {
 				double step_lr;
+				int ctl;
 
 				tp.epoch = ep;
 				tp.epoch_done = (int)text_stream_count(train);
@@ -1704,12 +1771,14 @@ double lm_train_stream(lm *model, text_stream *train, lm_adam *opt,
 				tp.ms_tok = (tokens > 0 && el > 0.0)
 				    ? 1000.0 * el / (double)tokens : -1.0;
 				fill_throughput(&tp, (int)tokens, el);
-				if (train_poll_control(&tp)) {
+				/* A stream cannot skip windows: restart the epoch. */
+				ctl = train_control_point(model, opt, ckpt_path,
+				    epoch_base + ep, 0, &tp);
+				if (ctl > 0) {
 					quit = 1;
 					break;
 				}
-				if (train_maybe_save(model, opt, ckpt_path,
-				    epoch_base + ep + 1, &tp) != 0)
+				if (ctl < 0)
 					goto fail;
 				lm_adam_zero_grad(model);
 				gpu_set_sync_mode(GPU_SYNC_BATCH);
@@ -1951,6 +2020,17 @@ double lm_train_stream(lm *model, text_stream *train, lm_adam *opt,
 			}
 			if (n0 == 0)
 				goto fail;	/* empty stream */
+			/* Stopped on request: a stream resumes at the epoch start. */
+			if (quit) {
+				g_train_stopped = 1;
+				if (ckpt_path && lm_save_checkpoint(model, opt,
+				    epoch_base + ep, 0, ckpt_path) != 0)
+					goto fail;
+				if (!g_progress_fn)
+					dbg_stamp("stopped on request; the epoch "
+					    "restarts on resume");
+				break;
+			}
 			/* Keep live train CE EMA; fallback probe only if no steps. */
 			if (last < 0.0 && n0 > 0)
 				last = lm_nll(model, ids0, n0);

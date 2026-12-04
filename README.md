@@ -398,7 +398,7 @@ Same code, three times the parameters, four times the data.
 - [x] **BIG1** Weight tying (`--tied`): one table for input and output, ~154M params saved at a 100k vocabulary; see [docs/weight-tying.md](docs/weight-tying.md)
 - [x] **BIG2** Data: 15.6B tokens of web text, code and French, 100k BPE (`scripts/fetch_code.py`, `scripts/build_code.sh`)
 - [x] **BIG3** Driver `scripts/run555m.sh`: builds its own 555M binary in `build/555m`; `--check` measures peak VRAM before the real run
-- [x] **BIG4** Live dashboard (`scripts/dashboard.py`): progress, loss curve, GPU, log tail
+- [x] **BIG4** Live dashboard (`scripts/dashboard.py`): progress, loss curve, GPU, log tail; Pause, Save now, Stop and Restart buttons ([docs/run-control.md](docs/run-control.md))
 - [x] **BIG5** HellaSwag during the run (`anni lm hellaswag`); see [docs/hellaswag.md](docs/hellaswag.md)
 - [x] **BIG6** Latent space viewer (`anni-probe`, `anni-latent`); see [docs/latent-space-viewer.md](docs/latent-space-viewer.md)
 - [x] **BIG7** ~~Finish the epoch~~ stopped for good at 77% (12.0B of 15.6B tokens) on 2026-11-16; the checkpoint and `curve.csv` stay as the baseline for **run1b**
@@ -516,6 +516,7 @@ What ChatGPT-class systems need **in code**, ordered so each section can ship as
 - [x] **OPS2** Crash-safe resume: epoch + window index in the checkpoint (`--ckpt-minutes`, **TALK2**)
 - [ ] **OPS3** Profiling hooks: NVTX ranges around fwd/bwd/Adam/data for nsys
 - [ ] **OPS4** Model card generator from manifest + EV2/EV3 numbers
+- [x] **OPS5** Run control by signal: pause, save now, save-and-stop with exit status 3, all storing the window reached; driven from the live dashboard ([docs/run-control.md](docs/run-control.md))
 
 **Honest ceiling:** Stage 3 is the *code surface* of a ChatGPT-like system. Matching closed product quality also needs enormous compute and proprietary data — out of scope for checkboxes, but every checkbox above is implementable in this C stack.
 

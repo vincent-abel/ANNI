@@ -1,9 +1,14 @@
+/* sigaction and SA_RESTART under -std=c99 */
+#ifndef _WIN32
+# define _DEFAULT_SOURCE
+#endif
 #include "main.h"
 #include "gpu.h"
 #include "hellaswag.h"
 #ifdef _WIN32
 #include "ann_posix.h"
 #else
+#include <signal.h>
 #include <unistd.h>
 #include <sys/time.h>
 #include <sys/ioctl.h>
@@ -88,6 +93,48 @@ static int run_lm_train_bench_gpu(int argc, char **argv)
 	return ms < 0.0 ? 1 : 0;
 }
 
+/*
+** Run control by signal, for `lm train` without the tower UI (the live
+** dashboard sends these):
+**   SIGUSR1         save a checkpoint at the next step
+**   SIGUSR2         pause / resume between steps (the GPU memory stays held)
+**   SIGTERM, SIGHUP save and stop at the next step; exit status 3
+*/
+static train_control g_sig_ctl;
+
+#ifndef _WIN32
+
+static void train_signal(int sig)
+{
+	if (sig == SIGUSR1)
+		g_sig_ctl.save_now = 1;
+	else if (sig == SIGUSR2)
+		g_sig_ctl.pause = !g_sig_ctl.pause;
+	else
+		g_sig_ctl.quit_save = 1;
+}
+
+static void train_signals_install(void)
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = train_signal;
+	sa.sa_flags = SA_RESTART;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGUSR1, &sa, NULL);
+	sigaction(SIGUSR2, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGHUP, &sa, NULL);
+	lm_train_set_control(&g_sig_ctl);
+}
+#else
+static void train_signals_install(void)
+{
+	lm_train_set_control(&g_sig_ctl);
+}
+#endif
+
 static int run_lm_train_core(int argc, char **argv, int use_tower)
 {
 	lm *model;
@@ -143,6 +190,9 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 	text_stream *tstream;
 	text_stream *vstream;
 	double val_nll;
+
+	if (!use_tower)
+		train_signals_install();
 
 	if (arg_flag(argc, argv, NULL, "--bench-gpu"))
 		return run_lm_train_bench_gpu(argc, argv);
@@ -545,6 +595,14 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 	}
 	if (loss < 0.0) {
 		fprintf(stderr, "lm train: failed (train or per-epoch save)\n");
+		goto done;
+	}
+	if (!use_tower && lm_train_stopped()) {
+		snprintf(msg, sizeof(msg), "lm train stopped on request; "
+		    "continue with --resume %s", out);
+		train_dbg(debug, msg);
+		fprintf(stderr, "%s\n", msg);
+		rc = 3;
 		goto done;
 	}
 	printf("LM train NLL %.4f\n", loss);

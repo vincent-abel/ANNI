@@ -54,5 +54,7 @@ typedef void	(*train_progress_fn)(const train_progress *p, void *userdata);
 
 void	lm_train_set_progress(train_progress_fn fn, void *userdata);
 void	lm_train_set_control(train_control *ctl);	/* NULL = ignore */
+/* 1 when the last training run stopped early on quit_save. */
+int	lm_train_stopped(void);
 
 #endif
