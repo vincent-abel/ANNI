@@ -266,8 +266,25 @@ static void test_r1b_lm_gpu(void)
 	r1b_gpu_diff("fp32 graphs vs plain", &plain, &other, 2e-5, 1e-5);
 	r1b_gpu_pass(GPU_PREC_BF16, 1, &other);
 	r1b_gpu_diff("bf16 graphs vs fp32", &plain, &other, 2e-3, 0.1);
-	for (i = 0; i < R1B_NV; i++)
+	for (i = 0; i < R1B_NV; i++) {
 		free(plain.g[i]);
+	}
+	/*
+	** RMSNorm final norm (every norm RMS): its FP32 output must be fresh
+	** in BF16 batch mode too, so BF16 tracks FP32 as with LayerNorm.
+	*/
+	{
+		lm_arch a = { 1, 0, 0, 0, 1, 100000.0f };
+
+		lm_arch_force(&a);
+		r1b_gpu_pass(GPU_PREC_FP32, 0, &plain);
+		r1b_gpu_pass(GPU_PREC_BF16, 1, &other);
+		r1b_gpu_diff("rms final norm bf16 graphs vs fp32", &plain,
+		    &other, 2e-3, 0.1);
+		for (i = 0; i < R1B_NV; i++) {
+			free(plain.g[i]);
+		}
+	}
 	r1b_gpu_arch(0, 0);
 	with_rope = r1b_gpu_row_spread(1);
 	legacy = r1b_gpu_row_spread(0);

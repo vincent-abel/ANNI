@@ -512,9 +512,11 @@ static int lm_final_norm(lm *model, lm_cache *c)
 	xp = mat_compute_ptr(c->hidden);
 	xh = mat_compute_ptr(lnc->x_hat);
 	if (xp && xh && xp == c->hidden->d_data
-	    && gpu_r1b_ln_forward_fp32(xp, xp, ln->gamma->data,
+	    && (ln->rms ? gpu_r1b_rms_forward_fp32(xp, xp, ln->gamma->data,
+	    xh, lnc->inv_std->data, lnc->T, LM_D_MODEL, ln->eps)
+	    : gpu_r1b_ln_forward_fp32(xp, xp, ln->gamma->data,
 	    ln->beta->data, xh, lnc->mean->data, lnc->inv_std->data, lnc->T,
-	    LM_D_MODEL, ln->eps) == 0) {
+	    LM_D_MODEL, ln->eps)) == 0) {
 		mat_mark_written(c->hidden, xp);
 		mat_mark_written(lnc->x_hat, xh);
 		return 0;

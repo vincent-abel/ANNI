@@ -31,6 +31,29 @@ extern "C" int gpu_r1b_ln_forward_fp32(ann_real *y, const ann_real *x,
 }
 
 /*
+** Same for an RMSNorm final norm (lm_arch_cur.rmsnorm): gpu_rms_forward
+** also writes only the BF16 twin in BF16 batch training. inv_rms is stored
+** where the RMSNorm path of layernorm.c keeps it (ln_cache.inv_std).
+*/
+extern "C" int gpu_r1b_rms_forward_fp32(ann_real *y, const ann_real *x,
+	const ann_real *gamma, ann_real *x_hat, ann_real *inv_rms, int T, int d,
+	double eps)
+{
+	OpScope _op(OP_LN_FWD);
+	int rc;
+
+	if (!y || !x || T <= 0 || d <= 0 || !gpu_available() || !ew_is_dev(y))
+		return -1;
+	pthread_mutex_lock(&g_ew_mu);
+	rc = gpu_rms_forward_locked(y, x, gamma, x_hat, inv_rms, T, d, eps,
+	    NULL);
+	pthread_mutex_unlock(&g_ew_mu);
+	if (rc == 0 && g_compute_prec == GPU_PREC_BF16)
+		act_bf16_publish(y, T * d);
+	return rc;
+}
+
+/*
 ** z-loss head pass, one block per row: the max / sum reductions of
 ** softmax_rows_kernel give lse = m + log s, then each thread rewrites its own
 ** columns as p (1 + 2 coef lse) - onehot. The CE of the target is the one of

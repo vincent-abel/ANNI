@@ -19,6 +19,21 @@ int gpu_r1b_ln_forward_fp32(ann_real *y, const ann_real *x,
 	return -1;
 }
 
+int gpu_r1b_rms_forward_fp32(ann_real *y, const ann_real *x,
+	const ann_real *gamma, ann_real *x_hat, ann_real *inv_rms, int T, int d,
+	double eps)
+{
+	(void)y;
+	(void)x;
+	(void)gamma;
+	(void)x_hat;
+	(void)inv_rms;
+	(void)T;
+	(void)d;
+	(void)eps;
+	return -1;
+}
+
 int gpu_r1b_ce_zloss(ann_real *logits, const int *tgt, int rows, int V,
 	double coef, ann_real *db_host, double *mean_ce)
 {

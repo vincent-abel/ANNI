@@ -12,6 +12,10 @@
 int	gpu_r1b_ln_forward_fp32(ann_real *y, const ann_real *x,
 	    const ann_real *gamma, const ann_real *beta, ann_real *x_hat,
 	    ann_real *mean, ann_real *inv_std, int T, int d, double eps);
+/* The same for an RMSNorm final norm (layernorm.rms). */
+int	gpu_r1b_rms_forward_fp32(ann_real *y, const ann_real *x,
+	    const ann_real *gamma, ann_real *x_hat, ann_real *inv_rms, int T,
+	    int d, double eps);
 
 /*
 ** Head loss with z-loss, FP32, in place over the device logits (bias
