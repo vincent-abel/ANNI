@@ -528,6 +528,10 @@ static void copy_lm_weights(lm *dst, const lm *src)
 		copy_mat(dst->embed->table, src->embed->table);
 	for (i = 0; i < dst->tr->n_blocks; i++)
 		copy_block(&dst->tr->blocks[i], &src->tr->blocks[i]);
+	if (dst->ln_f && src->ln_f) {
+		copy_vec(dst->ln_f->gamma, src->ln_f->gamma);
+		copy_vec(dst->ln_f->beta, src->ln_f->beta);
+	}
 	copy_mat(dst->w_head, src->w_head);
 	copy_vec(dst->b_head, src->b_head);
 }
@@ -540,6 +544,10 @@ static void add_lm_weights(lm *acc, const lm *src)
 		add_mat(acc->embed->table, src->embed->table);
 	for (i = 0; i < acc->tr->n_blocks; i++)
 		add_block(&acc->tr->blocks[i], &src->tr->blocks[i]);
+	if (acc->ln_f && src->ln_f) {
+		add_vec(acc->ln_f->gamma, src->ln_f->gamma);
+		add_vec(acc->ln_f->beta, src->ln_f->beta);
+	}
 	add_mat(acc->w_head, src->w_head);
 	add_vec(acc->b_head, src->b_head);
 }
@@ -552,6 +560,10 @@ static void scale_lm_weights(lm *m, double s)
 		scale_mat(m->embed->table, s);
 	for (i = 0; i < m->tr->n_blocks; i++)
 		scale_block(&m->tr->blocks[i], s);
+	if (m->ln_f) {
+		scale_vec(m->ln_f->gamma, s);
+		scale_vec(m->ln_f->beta, s);
+	}
 	scale_mat(m->w_head, s);
 	scale_vec(m->b_head, s);
 }

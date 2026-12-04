@@ -34,12 +34,4 @@ int	gpu_r1b_ce_zloss(ann_real *logits, const int *tgt, int rows, int V,
 /* Sum of lse^2 of the last gpu_r1b_ce_zloss (waits for the stream). */
 int	gpu_r1b_z_fetch_sum(double *z_sum);
 
-/*
-** lm-level getter (defined in lang/lm.c; belongs in lm.h, which this
-** worker does not own): coef * mean lse^2 over the predicting rows of the
-** last z-loss CE, -1 when none ran. Cheap on the host path; on the device
-** it waits for the stream, so call it only when the value is reported.
-*/
-double	lm_z_loss_last(void);
-
 #endif

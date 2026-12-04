@@ -1359,8 +1359,10 @@ size_t lm_packed_bytes(int B, int T, int vocab_size)
 	if (B <= 0 || T <= 0 || vocab_size <= 0)
 		return 0;
 	rows = (double)B * (double)T;
+	/* SwiGLU keeps its 2 D_FF pre-activation beside the D_FF hidden. */
 	per_layer_acts = (6.0 + 2.0 + 5.0 + 1.0
-	    + 2.0 * (double)LM_D_FF / LM_D_MODEL + 6.0) * rows * LM_D_MODEL;
+	    + (lm_arch_cur.swiglu ? 3.0 : 2.0) * (double)LM_D_FF / LM_D_MODEL
+	    + 6.0) * rows * LM_D_MODEL;
 	scores = (double)B * LM_N_HEADS * (double)T * (double)T;
 	/*
 	** S11: checkpoint keeps ~2 live blocks of acts. Tiled flash (S7/40TF):

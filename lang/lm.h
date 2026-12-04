@@ -29,6 +29,11 @@ typedef struct	lm {
 */
 void	lm_set_z_loss(double coef);
 double	lm_z_loss(void);
+/*
+** coef * mean lse^2 over the predicting rows of the last z-loss CE, -1 when
+** none ran. On the device it waits for the stream: call it only to report.
+*/
+double	lm_z_loss_last(void);
 
 /*
 ** B sequences of T tokens packed back to back: n = B*T rows. Classic

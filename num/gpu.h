@@ -232,7 +232,7 @@ int	gpu_attn_flash_fwd(mat *concat, const mat *q, const mat *k,
 /*
 ** Fused tensor-core causal attention (BF16 mma.sync, FP32 accumulate): same
 ** outputs as gpu_attn_flash_fwd (concat + lse). -1 = use another path
-** (needs T % 64 == 0, dh in {16,32,48,64}, BF16 mode, no seqlens, the
+** (needs T % 64 == 0, dh in {16,32,48,64,128}, BF16 mode, no seqlens, the
 ** fused QKV rows of gpu_attn_qkv_fused, ANN_FA2 not 0).
 */
 int	gpu_attn_fa_fwd(mat *concat, const mat *q, const mat *k,

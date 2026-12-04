@@ -6377,9 +6377,11 @@ static int fa2_on(void)
 ** fused QKV GEMM (gpu_attn_qkv_fused, BF16 output) and read strided by
 ** the FA2 kernels: no FP32 q/k/v and no head packing. Keyed on the FP32 q
 ** mat's device buffer (stable per layer); live between a forward and its
-** backward. 16 slots cover 12 layers; 24 MB per slot at B*T=4096, D=1024.
+** backward. One slot per layer is needed, or the round-robin reuse drops a
+** layer's rows before its backward (run1b has 30 blocks): 64 slots, buffers
+** allocated on first use; 9 MB per slot at B*T=1024, D=1536.
 */
-#define QKV_BF16_SLOTS	16
+#define QKV_BF16_SLOTS	64
 typedef struct {
 	const ann_real	*key;
 	void		*buf;
