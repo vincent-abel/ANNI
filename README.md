@@ -519,6 +519,19 @@ What ChatGPT-class systems need **in code**, ordered so each section can ship as
 
 **Honest ceiling:** Stage 3 is the *code surface* of a ChatGPT-like system. Matching closed product quality also needs enormous compute and proprietary data — out of scope for checkboxes, but every checkbox above is implementable in this C stack.
 
+### Dream updates: learning after training
+
+The model changes its own weights after training: per request on a throwaway adapter, and offline in a gated "night" that replays the day. Repeated on its own output, it is a slow, checked form of recursive self-improvement. Design: [docs/dream-updates.md](docs/dream-updates.md).
+
+- [ ] **DRM1** LoRA-style adapters on chosen matrices: train, save, load, merge into the base, delete
+- [ ] **DRM2** Test-time training: a few steps on the current context into a fresh adapter, answer, discard
+- [ ] **DRM3** Episode log: sessions, corrections and test or tool results, kept local, readable and deletable by the user
+- [ ] **DRM4** Dream generation: the model turns episodes into training examples; only examples an outside check confirms (code runs, tests pass, matches a correction) are kept
+- [ ] **DRM5** Night update: dreams + pretraining replay + KL to the base model, into the adapter
+- [ ] **DRM6** Gate: held-out bits per byte, HellaSwag, `qbench/`, `taskbench/` must not regress and a probe built from the episodes must improve, else roll back; every night logged
+- [ ] **DRM7** Repeated nights (the self-improvement loop): periodic merge into a new base, held-out sets the dreams never read, refreshed over time
+- [ ] **DRM8** Fast-weight memory layer (Titans / TTT-layer style) that learns the context in the forward pass
+
 ## Target
 
 **Stage 1** — the “small LLM, not toy” bar (✅ passed, with a bigger model than planned):

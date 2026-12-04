@@ -190,6 +190,7 @@ Full code checklists live in the root [`../README.md`](../README.md): **Capable 
 - [Weight tying](weight-tying.md)
 - [1B run plan](run1b-plan.md)
 - [Runtime model shape](runtime-shape.md)
+- [Dream updates](dream-updates.md)
 - [100k BPE trainer](bpe-trainer-100k.md)
 - [Context 2048](context-2048.md)
 - [LR schedule on continue](lr-schedule-continue.md)
@@ -554,6 +555,9 @@ About 1.0B parameters (30 blocks, D=1536, 12 heads of 128) with SwiGLU, RMSNorm,
 
 ### [Runtime model shape](runtime-shape.md)
 D, heads, FF and blocks are runtime values: a checkpoint is loaded at the shape in its header, a new model takes `--d-model`, `--heads`, `--d-ff`, `--blocks`. One binary loads every model; the first model of a process freezes its shape.
+
+### [Dream updates](dream-updates.md)
+Learning after training: test-time training on a throwaway adapter per request, and an offline "night" that turns the day's sessions into checked training data, trains an adapter with pretraining replay and a KL tie to the base, and keeps it only if the evaluation suite does not regress.
 
 ### [Context 2048](context-2048.md)
 Windows of up to 2048 tokens instead of 256. Nothing in the weights depends on the length; talk-170m was stretched by training a little more on long windows, while the 555M run trained at 256 throughout.
