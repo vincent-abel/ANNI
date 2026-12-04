@@ -31,6 +31,8 @@ int	gpu_compute_prec(void);
 void	gpu_set_fp8(int on);
 void	gpu_set_fp8_dgrad(int on);
 void	gpu_set_fp8_wgrad(int on);
+/* Temporarily pause/resume FP8 without resetting delayed activation scales. */
+int	gpu_fp8_pause(int pause);
 int	gpu_fp8(void);
 /*
 ** Block until all queued device work finishes. In GPU_SYNC_BATCH mode the

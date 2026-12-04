@@ -1376,10 +1376,12 @@ int lm_graph_step(lm *model, lm_cache *c, mat *dh, const int *ids, int B,
 		/* Nothing of the capture ran: do the microbatch for real. */
 		gpu_graph_destroy();
 		gpu_grad_twins_clear();
-		if (++g_graph.fails == LM_GRAPH_MAX_FAILS)
+		if (++g_graph.fails == LM_GRAPH_MAX_FAILS) {
 			fprintf(stderr, "cuda graphs: capture failed %d times, "
 			    "training on without graphs (ANN_GRAPH_DEBUG=1 says why)\n",
 			    LM_GRAPH_MAX_FAILS);
+			gpu_graph_set_mode(0);
+		}
 	}
 	rc = graph_body(model, c, dh, ids, B, T, mean_ce);
 	gpu_ids_unstage();

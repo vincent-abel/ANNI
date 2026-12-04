@@ -298,7 +298,7 @@ static void r1b_gpu_zloss_large_v(void)
 #define R1B_MG_B	2
 #define R1B_MG_T	384
 #define R1B_MG_V	20000
-#define R1B_MG_STEPS	2
+#define R1B_MG_STEPS	4
 #define R1B_MG_MB	3
 #define R1B_MG_NV	5
 
@@ -320,7 +320,8 @@ static void r1b_mg_fill_ids(int *ids, int n, int V, unsigned seed)
 	}
 }
 
-static void r1b_mg_pass(int prec, int graphs, r1b_mg_run *out)
+static void r1b_mg_pass(int prec, int graphs, int act_ckpt, int sample_mid,
+	r1b_mg_run *out)
 {
 	static int ids[R1B_MG_B * R1B_MG_T];
 	lm *m;
@@ -331,8 +332,10 @@ static void r1b_mg_pass(int prec, int graphs, r1b_mg_run *out)
 	int s;
 	int a;
 	int i;
+	int prev_ckpt = block_act_checkpoint_enabled();
 
 	srand(777);
+	block_set_act_checkpoint(act_ckpt);
 	m = lm_create_vocab(R1B_MG_V);
 	assert(m && m->ln_f);
 	opt = lm_adam_create(m);
@@ -368,6 +371,19 @@ static void r1b_mg_pass(int prec, int graphs, r1b_mg_run *out)
 			lm_adam_step_scaled(opt, 1e-3,
 			    1.0 / (double)(R1B_MG_MB * R1B_MG_B
 			    * (R1B_MG_T - 1)));
+		if (sample_mid && s + 1 < R1B_MG_STEPS) {
+			int sids[4 * 64];
+			int was = gpu_fp8_pause(1);
+			lm_cache *sc = lm_cache_create_packed(4, 64);
+
+			assert(sc);
+			r1b_mg_fill_ids(sids, 4 * 64, R1B_MG_V, 999u + (unsigned)s);
+			assert(lm_forward_cache_packed(m, sids, 4, 64, sc) == 0);
+			lm_cache_free(&sc);
+			gpu_fp8_pause(was);
+			gpu_device_sync();
+			lm_graph_invalidate();
+		}
 	}
 	assert(mat_pull_host(m->dw_head) == 0);
 	assert(mat_pull_host(m->tr->blocks[0].attn->dwq) == 0);
@@ -390,8 +406,10 @@ static void r1b_mg_pass(int prec, int graphs, r1b_mg_run *out)
 	if (graphs) {
 		long reps = lm_graph_replays();
 
-		printf("  r1b modern graphs (%s): replays %ld\n",
-		    prec == PREC_FP8 ? "fp8" : "bf16", reps);
+		printf("  r1b modern graphs (%s%s%s): replays %ld\n",
+		    prec == PREC_FP8 ? "fp8" : "bf16",
+		    act_ckpt ? "+ckpt" : "",
+		    sample_mid ? "+sample" : "", reps);
 		/* Fail if capture fell back to uncaptured execution. */
 		assert(reps == R1B_MG_STEPS * (R1B_MG_MB - 1));
 	}
@@ -399,13 +417,14 @@ static void r1b_mg_pass(int prec, int graphs, r1b_mg_run *out)
 	lm_set_z_loss(0.0);
 	gpu_set_fp8(0);
 	gpu_set_sync_mode(GPU_SYNC_EAGER);
+	block_set_act_checkpoint(prev_ckpt);
 	mat_free(&dh);
 	lm_cache_free(&c);
 	lm_adam_free(&opt);
 	lm_free(&m);
 }
 
-static void r1b_mg_check(const char *tag, int prec, double loss_tol,
+static void r1b_mg_check(const char *tag, int prec, int act_ckpt, double loss_tol,
 	double grad_tol)
 {
 	r1b_mg_run plain;
@@ -414,8 +433,8 @@ static void r1b_mg_check(const char *tag, int prec, double loss_tol,
 	double gw = 0.0;
 	int i;
 
-	r1b_mg_pass(prec, 0, &plain);
-	r1b_mg_pass(prec, 1, &graphed);
+	r1b_mg_pass(prec, 0, act_ckpt, 0, &plain);
+	r1b_mg_pass(prec, 1, act_ckpt, 0, &graphed);
 	for (i = 0; i < R1B_MG_STEPS * R1B_MG_MB; i++) {
 		if (fabs(plain.ce[i] - graphed.ce[i]) > lw)
 			lw = fabs(plain.ce[i] - graphed.ce[i]);
@@ -436,6 +455,35 @@ static void r1b_mg_check(const char *tag, int prec, double loss_tol,
 	assert(gw <= grad_tol);
 }
 
+static void r1b_mg_check_sample_neutral(const char *tag, int prec,
+	double loss_tol, double grad_tol)
+{
+	r1b_mg_run base;
+	r1b_mg_run samp;
+	double lw = 0.0;
+	double gw = 0.0;
+	int i;
+
+	r1b_mg_pass(prec, 1, 1, 0, &base);
+	r1b_mg_pass(prec, 1, 1, 1, &samp);
+	for (i = 0; i < R1B_MG_STEPS * R1B_MG_MB; i++) {
+		if (fabs(base.ce[i] - samp.ce[i]) > lw)
+			lw = fabs(base.ce[i] - samp.ce[i]);
+	}
+	for (i = 0; i < R1B_MG_NV; i++) {
+		double d = max_rel_diff(base.g[i], samp.g[i], base.n[i]);
+
+		if (d > gw)
+			gw = d;
+		free(base.g[i]);
+		free(samp.g[i]);
+	}
+	printf("  r1b sample-neutral %s: loss gap %.2e, grad rel err %.2e\n",
+	    tag, lw, gw);
+	assert(lw <= loss_tol);
+	assert(gw <= grad_tol);
+}
+
 static void r1b_gpu_modern_graphs(void)
 {
 	lm_shape prev_shape = lm_shape_cur;
@@ -449,8 +497,15 @@ static void r1b_gpu_modern_graphs(void)
 	lm_arch_modern(&a);
 	lm_arch_force(&a);
 	attn_set_flash(1);
-	r1b_mg_check("bf16", GPU_PREC_BF16, 2e-5, 1e-5);
-	r1b_mg_check("fp8", PREC_FP8, 2e-4, 1e-4);
+	r1b_mg_check("bf16", GPU_PREC_BF16, 0, 2e-5, 1e-5);
+	r1b_mg_check("fp8", PREC_FP8, 0, 2e-4, 1e-4);
+	r1b_mg_check("fp8+ckpt", PREC_FP8, 1, 2e-4, 1e-4);
+	r1b_mg_check_sample_neutral("bf16+ckpt", GPU_PREC_BF16, 2e-5, 1e-5);
+	r1b_mg_check_sample_neutral("fp8+ckpt", PREC_FP8, 2e-4, 1e-4);
+	/* 1B-like d_ff / d_model > 2 ratio with --act-checkpoint + --fp8. */
+	lm_shape_cur.d_ff = 768;
+	lm_shape_cur.n_blocks = 4;
+	r1b_mg_check("fp8+ckpt+wide", PREC_FP8, 1, 2e-4, 1e-4);
 	r1b_gpu_arch(0, 0);
 	lm_shape_cur = prev_shape;
 	attn_set_flash(prev_flash);

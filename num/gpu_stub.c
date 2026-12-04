@@ -321,6 +321,12 @@ void gpu_set_fp8(int on)
 	(void)on;
 }
 
+int gpu_fp8_pause(int pause)
+{
+	(void)pause;
+	return 0;
+}
+
 int gpu_fp8(void)
 {
 	return 0;

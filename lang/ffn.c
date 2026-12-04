@@ -453,7 +453,7 @@ int ffn_backward(mat *dx, const mat *dout, ffn *f, const ffn_cache *c)
 		return -1;
 	T = c->T;
 	/* One shared dh across blocks (bwd is serial); avoids per-step malloc. */
-	if (!s_dh || s_dh_T != T) {
+	if (!s_dh || s_dh_T != T || s_dh->cols != LM_D_FF) {
 		mat_free(&s_dh);
 		s_dh = mat_create_dev(T, LM_D_FF);
 		s_dh_T = s_dh ? T : 0;

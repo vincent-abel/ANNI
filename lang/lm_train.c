@@ -1422,59 +1422,141 @@ static void json_str(FILE *fp, const char *s)
 	fputc('"', fp);
 }
 
+#define SAMPLE_MAX_PROMPTS	16
+
 /*
-** Greedy continuation of PROMPT by up to MAX_NEW tokens into OUT, with one
-** full forward per token on the current weights (no KV cache: the device
-** decoder has no RoPE). Never uploads host weights: in training the device
-** copy is the current one. Returns the tokens generated, or -1.
+** Batched greedy continuation of NP prompts by up to MAX_NEW tokens each,
+** using one fixed (B, T_pad) packed forward per step (FA2 on GPU, ~4 LT
+** algo entries so g_lt_algo never evicts training shapes) with FP8 paused
+** so delayed FP8 activation scales are untouched. Reads live device weights
+** (aliased BF16 masters) without syncing the optimizer to host.
 */
-static int train_sample_one(lm *model, const char *prompt, int max_new,
-	char *out, int cap)
+static int train_sample_batch(lm *model, char *const *prompts, int np,
+	int max_new, char outs[][4096], int cap)
 {
-	int ids[LM_MAX_CTX];
+	int ids[SAMPLE_MAX_PROMPTS][LM_MAX_CTX];
+	int len[SAMPLE_MAX_PROMPTS];
+	int out_len[SAMPLE_MAX_PROMPTS];
+	int done[SAMPLE_MAX_PROMPTS];
 	char piece[1024];
-	lm_cache *c;
-	vec *logits;
-	int n;
-	int len;
-	int pn;
-	int i;
+	int *batch_ids = NULL;
+	lm_cache *c = NULL;
+	mat *h_last = NULL;
+	mat *logits_m = NULL;
+	int B;
+	int T_pad;
+	int max_p = 0;
+	int active = 0;
+	int fp8_was;
+	int p;
+	int step;
 	int v;
 	int best;
+	int pn;
+	int rc = -1;
 
-	out[0] = '\0';
-	n = lm_encode(model, prompt, ids, LM_MAX_CTX);
-	logits = vec_create(model->vocab_size);
-	if (n <= 0 || !logits) {
-		vec_free(&logits);
+	if (!model || !prompts || np <= 0 || np > SAMPLE_MAX_PROMPTS || max_new <= 0)
 		return -1;
-	}
-	len = 0;
-	for (i = 0; i < max_new && n < LM_MAX_CTX; i++) {
-		c = lm_cache_create(n);
-		if (!c || lm_forward_cache(model, ids, n, c) != 0
-		    || lm_logits_at(logits, model, c->hidden, n - 1) != 0) {
-			lm_cache_free(&c);
-			vec_free(&logits);
-			return -1;
+	for (p = 0; p < np; p++) {
+		outs[p][0] = '\0';
+		out_len[p] = 0;
+		len[p] = lm_encode(model, prompts[p], ids[p], LM_MAX_CTX);
+		done[p] = (len[p] <= 0 || len[p] >= LM_MAX_CTX) ? 1 : 0;
+		if (!done[p]) {
+			active++;
+			if (len[p] > max_p)
+				max_p = len[p];
 		}
-		lm_cache_free(&c);
-		best = 0;
-		for (v = 1; v < logits->n; v++)
-			if (logits->data[v] > logits->data[best])
-				best = v;
-		if (best == VOCAB_EOS)
-			break;
-		ids[n++] = best;
-		pn = lm_decode(model, &best, 1, piece, (int)sizeof(piece));
-		if (pn < 0 || len + pn >= cap)
-			break;
-		memcpy(out + len, piece, (size_t)pn);
-		len += pn;
-		out[len] = '\0';
 	}
-	vec_free(&logits);
-	return i;
+	if (active == 0)
+		return 0;
+	T_pad = max_p + max_new;
+	if (gpu_available())
+		T_pad = (T_pad + 63) & ~63;
+	if (T_pad > LM_MAX_CTX)
+		T_pad = LM_MAX_CTX;
+	if (T_pad < 2)
+		T_pad = 2;
+	B = (np >= 2) ? np : (gpu_available() ? 2 : 1);
+	fp8_was = gpu_fp8_pause(1);
+	batch_ids = calloc((size_t)B * (size_t)T_pad, sizeof(int));
+	c = (B >= 2) ? lm_cache_create_packed(B, T_pad) : lm_cache_create(T_pad);
+	h_last = mat_create(np, LM_D_MODEL);
+	logits_m = mat_create(np, model->vocab_size);
+	if (!batch_ids || !c || !h_last || !logits_m)
+		goto out;
+	for (step = 0; step < max_new && active > 0; step++) {
+		memset(batch_ids, 0, (size_t)B * (size_t)T_pad * sizeof(int));
+		for (p = 0; p < np; p++) {
+			int cp = len[p] > T_pad ? T_pad : len[p];
+			if (cp > 0)
+				memcpy(batch_ids + (size_t)p * (size_t)T_pad,
+				    ids[p], (size_t)cp * sizeof(int));
+		}
+		if (B >= 2) {
+			if (lm_forward_cache_packed(model, batch_ids, B, T_pad, c) != 0)
+				goto out;
+		} else {
+			if (lm_forward_cache(model, batch_ids, T_pad, c) != 0)
+				goto out;
+		}
+		if (mat_pull_host(c->hidden) != 0 || !c->hidden->data)
+			goto out;
+		for (p = 0; p < np; p++) {
+			int pos = len[p] > 0 ? len[p] - 1 : 0;
+			if (pos >= T_pad)
+				pos = T_pad - 1;
+			memcpy(h_last->data + (size_t)p * (size_t)LM_D_MODEL,
+			    c->hidden->data + ((size_t)p * (size_t)T_pad
+			    + (size_t)pos) * (size_t)LM_D_MODEL,
+			    (size_t)LM_D_MODEL * sizeof(ann_real));
+		}
+		mat_host_dirty(h_last);
+		if (mat_mul(logits_m, h_last, model->w_head) != 0
+		    || mat_ensure_host(logits_m) != 0)
+			goto out;
+		for (p = 0; p < np; p++) {
+			const ann_real *row;
+			ann_real best_v;
+
+			if (done[p])
+				continue;
+			row = logits_m->data + (size_t)p * (size_t)model->vocab_size;
+			best = 0;
+			best_v = row[0] + model->b_head->data[0];
+			for (v = 1; v < model->vocab_size; v++) {
+				ann_real lv = row[v] + model->b_head->data[v];
+				if (lv > best_v) {
+					best_v = lv;
+					best = v;
+				}
+			}
+			if (best == VOCAB_EOS || len[p] >= T_pad || len[p] >= LM_MAX_CTX) {
+				done[p] = 1;
+				active--;
+				continue;
+			}
+			ids[p][len[p]++] = best;
+			pn = lm_decode(model, &best, 1, piece, (int)sizeof(piece));
+			if (pn < 0 || out_len[p] + pn >= cap) {
+				done[p] = 1;
+				active--;
+				continue;
+			}
+			memcpy(outs[p] + out_len[p], piece, (size_t)pn);
+			out_len[p] += pn;
+			outs[p][out_len[p]] = '\0';
+		}
+	}
+	rc = 0;
+out:
+	mat_free(&logits_m);
+	mat_free(&h_last);
+	lm_cache_free(&c);
+	free(batch_ids);
+	gpu_fp8_pause(fp8_was);
+	gpu_device_sync();
+	return rc;
 }
 
 /*
@@ -1485,43 +1567,50 @@ static int train_sample_one(lm *model, const char *prompt, int max_new,
 static void train_sample_report(lm *model, lm_adam *opt, long at)
 {
 	char prompts[sizeof(g_sample_prompts)];
-	char text[4096];
+	char *ptrs[SAMPLE_MAX_PROMPTS];
+	char outs[SAMPLE_MAX_PROMPTS][4096];
 	char msg[600];
 	char *p;
 	char *bar;
 	FILE *fp;
 	time_t now;
+	int np = 0;
+	int i;
 	int k;
 
+	(void)opt;
 	if (!model || !g_sample_path[0])
 		return;
-	if (opt)
-		lm_adam_sync_host(opt);
 	fp = fopen(g_sample_path, "a");
 	if (!fp)
 		return;
 	now = time(NULL);
 	snprintf(prompts, sizeof(prompts), "%s", g_sample_prompts);
-	for (p = prompts; p && *p; p = bar) {
+	for (p = prompts; p && *p && np < SAMPLE_MAX_PROMPTS; p = bar) {
 		bar = strchr(p, '|');
 		if (bar)
 			*bar++ = '\0';
 		if (!*p)
 			continue;
-		if (train_sample_one(model, p, g_sample_new, text,
-		    (int)sizeof(text)) < 0)
-			snprintf(text, sizeof(text), "(generation failed)");
+		ptrs[np++] = p;
+	}
+	if (np > 0 && train_sample_batch(model, ptrs, np, g_sample_new, outs,
+	    (int)sizeof(outs[0])) < 0) {
+		for (i = 0; i < np; i++)
+			snprintf(outs[i], sizeof(outs[i]), "(generation failed)");
+	}
+	for (i = 0; i < np; i++) {
 		fprintf(fp, "{\"time\": %ld, \"tokens\": %ld, \"prompt\": ",
 		    (long)now, at);
-		json_str(fp, p);
+		json_str(fp, ptrs[i]);
 		fputs(", \"text\": ", fp);
-		json_str(fp, text);
+		json_str(fp, outs[i]);
 		fputs("}\n", fp);
-		for (k = 0; text[k]; k++)
-			if (text[k] == '\n' || text[k] == '\r')
-				text[k] = ' ';
+		for (k = 0; outs[i][k]; k++)
+			if (outs[i][k] == '\n' || outs[i][k] == '\r')
+				outs[i][k] = ' ';
 		snprintf(msg, sizeof(msg), "sample at %ld tokens: %.120s|%.400s", at,
-		    p, text);
+		    ptrs[i], outs[i]);
 		dbg_stamp(msg);
 	}
 	fclose(fp);

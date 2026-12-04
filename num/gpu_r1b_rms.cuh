@@ -381,7 +381,7 @@ static int gpu_rms_forward_locked(ann_real *y, const ann_real *x,
 
 #if defined(ANN_CUBLAS) && CUDART_VERSION >= 12000
 		if (d <= 4096
-		    && fp8_hot_prepare(T * d, ry.dev, &y8, &sc8, &am8) == 0)
+		    && fp8_hot_prepare(T * d, gamma, &y8, &sc8, &am8) == 0)
 			hot = 1;
 #endif
 		if (ln_fast_ok(d, ry.dev, rx.dev, rg.dev, NULL,
