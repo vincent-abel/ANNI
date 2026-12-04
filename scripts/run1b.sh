@@ -40,6 +40,8 @@ ACCUM=${ACCUM:-64}
 BUDGET=${BUDGET:-15600000000}
 EXTRA=${EXTRA:-}
 CHECK_SECONDS=${CHECK_SECONDS:-600}
+# Greedy samples of the live model, on the dashboard (OUT.samples.jsonl).
+SAMPLE_MINUTES=${SAMPLE_MINUTES:-5}
 SHAPE="--d-model 1536 --heads 12 --d-ff 4096 --blocks 30"
 SESSION=run1b
 LOGS=logs/run1b
@@ -90,6 +92,8 @@ train() {
 	    --adam-beta2 0.95 --grad-clip 1.0 --weight-decay 0.1 \
 	    --flash-attn --bf16 --fp8 --cuda-graphs --act-checkpoint --eval-windows 1024 \
 	    --eval-every-tokens "$EVAL_EVERY" \
+	    --sample-minutes "$SAMPLE_MINUTES" --sample-tokens 32 \
+	    --sample-prompts "The capital of France is|Once upon a time|def fibonacci(n):|Il était une fois" \
 	    --ckpt-minutes 30 --seed 1 $EXTRA -d
 }
 
@@ -104,10 +108,10 @@ if [ "${1:-}" = "--check" ]; then
 	nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 2 \
 	    > "$LOGS/check_vram.log" &
 	smi=$!
-	timeout "$CHECK_SECONDS" bash -c "$(declare -f train); $(declare -p ANNI SHAPE TRAIN VAL VOCAB WINDOW BATCH ACCUM WARMUP BUDGET EVAL_EVERY EXTRA); \
+	timeout "$CHECK_SECONDS" bash -c "$(declare -f train); $(declare -p ANNI SHAPE TRAIN VAL VOCAB WINDOW BATCH ACCUM WARMUP BUDGET EVAL_EVERY EXTRA SAMPLE_MINUTES); \
 	    train --force models/run1b-check.bin" > "$LOGS/check.log" 2>&1 || true
 	kill "$smi"
-	rm -f models/run1b-check.bin models/run1b-check.bin.manifest.json
+	rm -f models/run1b-check.bin models/run1b-check.bin.manifest.json models/run1b-check.bin.samples.jsonl
 	log "peak VRAM $(sort -n "$LOGS/check_vram.log" | tail -1) MiB"
 	tail -5 "$LOGS/check.log"
 	exit 0
@@ -123,7 +127,7 @@ if [ "${1:-}" != "--inside" ]; then
 	# overrides on the command line, or the session falls back to defaults.
 	pass=""
 	for v in RUN1B_VALIDATE ANNI DATA_DIR VOCAB TRAIN VAL VAL_TRAIN VAL_TOKENS \
-	    WINDOW BATCH ACCUM BUDGET EXTRA CHECK_SECONDS; do
+	    WINDOW BATCH ACCUM BUDGET EXTRA CHECK_SECONDS SAMPLE_MINUTES; do
 		[ -n "${!v+x}" ] && pass+=" $v=$(printf %q "${!v}")"
 	done
 	tmux new-session -d -s "$SESSION" \
@@ -138,7 +142,8 @@ pretrain >> "$LOGS/pretrain.log" 2>&1
 rc=$?
 set -e
 case $rc in
-0) log "pretraining done (token budget reached)" ;;
+0) log "pretraining done (token budget reached)"
+   touch "$LOGS/.pretrained" ;;	# scripts/run1b_checks.py runs its last step
 3) log "stopped on request; run again to resume" ;;
 *) log "pretraining failed (exit $rc), see $LOGS/pretrain.log" ;;
 esac

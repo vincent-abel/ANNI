@@ -68,6 +68,13 @@ void	lm_train_set_resume_pos(int window_pos);
 ** 0 keeps the probe at every 5% of the epoch.
 */
 void	lm_train_set_eval_every_tokens(long tokens);
+/*
+** Every MINUTES of training, generate MAX_NEW tokens greedily after each
+** prompt (PROMPTS separated by '|') and append one JSON line per prompt to
+** PATH: {"time", "tokens", "prompt", "text"}. 0 minutes = off.
+*/
+void	lm_train_set_samples(double minutes, const char *prompts, int max_new,
+		const char *path);
 /* Bytes per token of those windows, for bits per byte in the eval line. */
 void	lm_train_set_eval_bytes_per_token(double bytes);
 /* Index of eval window I of K in a file of NW windows (all if K >= NW). */

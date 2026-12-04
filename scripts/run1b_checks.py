@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Test the 555M model at each step of the dashboard, pausing the run.
+"""Test the 1B model at each step of the dashboard, pausing the run.
 
-    scripts/run555m_checks.py           # follow the run, in tmux session checks555m
-    scripts/run555m_checks.py --now STEP  # test the last save, the run being stopped
+    tmux new -d -s checks1b scripts/run1b_checks.py   # follow the run
+    scripts/run1b_checks.py --now STEP  # test the last save, the run being stopped
 
 At the first save past a step's tokens: stop the training, run the test of
 that step and again those of all the steps before it, in order, into
-logs/run555m/tests/DATE-STEP/KIND.txt, and start the training from that save.
-The dashboard shows the last level and keeps all of them in its History tab.
+logs/run1b/tests/DATE-STEP/KIND.txt, and start the training from that save.
+The dashboard shows the last level and keeps all of them in its Checks tab.
 Each step first keeps the weights of that save, for comparisons, as
-models/run555m-base-STEP.bin. From the first chat try on, it also fine-tunes its
+models/run1b-base-STEP.bin. From the first chat try on, it also fine-tunes its
 own copy, the chat kinds run on it, and only its weights are kept. Each step
 also scores the pretrained model on HellaSwag, into the dashboard tab of that
-name; scripts/hellaswag_build.sh must have been run. The last step
-waits for the chat model of the run. A failed test writes its error in place of its output, so it
-is not retried at every save, and the training restarts anyway.
+name; scripts/hellaswag_build.sh must have been run. The last step runs once
+scripts/run1b.sh reports the token budget reached (logs/run1b/.pretrained).
+A failed test writes its error in place of its output, so it is not retried
+at every save, and the training restarts anyway.
+
+The vocabulary comes from DATA_DIR in run1b.local.env (else run1b.env), as
+for scripts/run1b.sh; the chat data from CHAT_TRAIN and CHAT_VAL there, with
+data/chat100k_*_mids.bin as the default.
 """
 from __future__ import annotations
 
@@ -31,21 +36,44 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dashboard
 from dashboard import HELLASWAG, MILESTONES, PROGRESS, ROOT, TESTS, hellaswag_rows, levels, step_slug
 
-LOGS = ROOT / "logs/run555m"
-ANNI = ROOT / "build/555m/anni"
-BENCH = ROOT / "build/hellaswag/anni"	# the same model code, with the bench
-MODEL = ROOT / "models/run555m.bin"
-CHAT = ROOT / "models/run555m-chat.bin"
-VOCAB = "data/mix100k.vocab"
-WINDOW = 256
+LOGS = ROOT / "logs/run1b"
+ANNI = ROOT / "anni"	# the run uses ./anni as built from HEAD, with the bench
+BENCH = ANNI
+MODEL = ROOT / "models/run1b.bin"
+WINDOW = 1024
 CHAT_STEP = "First chat try"
 SEPARATOR = "\n\n---\n\n"
-EARLIER_WEIGHTS = {"Readable text": ("models/run555m-base-0.653g.bin", 0.653)}	# before the bench
-STEP_TOKENS = 131072
-TOTAL_TOKENS = 15_590_156_032
-PARAMS = 555_762_080
+STEP_TOKENS = 2 * 64 * WINDOW	# BATCH x ACCUM x WINDOW of scripts/run1b.sh
+TOTAL_TOKENS = 15_600_000_000
+RUN_FLAGS = ["--arch", "modern", "--z-loss", "1e-4", "--muon", "--bf16-master",
+             "--flash-attn", "--bf16", "--fp8", "--cuda-graphs", "--act-checkpoint"]
+
+
+def config() -> dict:
+    """KEY=value lines of run1b.local.env, else of the run1b.env mockup."""
+    path = ROOT / "run1b.local.env"
+    if not path.exists():
+        path = ROOT / "run1b.env"
+        print(f"checks: no run1b.local.env, using the example paths of {path.name}",
+              file=sys.stderr, flush=True)
+    out = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, eq, value = line.partition("=")
+        if eq and not line.lstrip().startswith("#"):
+            out[key.strip()] = value.strip().strip("\"'")
+    return out
+
+
+CONF = config()
+DATA_DIR = os.environ.get("DATA_DIR", CONF.get("DATA_DIR", "/opt/anni-data"))
+VOCAB = os.environ.get("VOCAB", f"{DATA_DIR}/mix100k.vocab")
+CHAT_TRAIN = os.environ.get("CHAT_TRAIN", CONF.get("CHAT_TRAIN", "data/chat100k_train_mids.bin"))
+CHAT_VAL = os.environ.get("CHAT_VAL", CONF.get("CHAT_VAL", "data/chat100k_val_mids.bin"))
+dashboard.load_manifest(str(MODEL.relative_to(ROOT)))
+PARAMS = dashboard.param_count()
 ADAM_HEADER = 20	# has_adam, epoch, step, t, n as int32
 STARTED = re.compile(rb"\[([\d-]+ [\d:]+)\] epoch \d+/\d+ starting")
 SAVED = re.compile(rb"\[([\d-]+ [\d:]+)\] saved checkpoint \S+ \(epoch \d+, window (\d+)/")
@@ -99,6 +127,7 @@ KINDS = dict(zip([m[0] for m in MILESTONES],
 FINAL_STEP = MILESTONES[-1][0]
 NAMES = [m[0] for m in MILESTONES]
 TUNED = NAMES[NAMES.index(CHAT_STEP):]	# kinds that need a chat model
+PRETRAINED = LOGS / ".pretrained"	# scripts/run1b.sh: token budget reached
 
 
 def say(text: str) -> None:
@@ -123,17 +152,18 @@ def stop_run() -> None:
     pid = trainer()
     if pid:
         os.kill(pid, signal.SIGTERM)
-    while alive("run555m"):
+    while alive("run1b"):
         time.sleep(1)
 
 
 def start_run() -> None:
-    subprocess.run(["scripts/run555m.sh"], cwd=ROOT, check=True)
-    while alive("shots555m"):	# it leaves on its own once the run has gone
+    subprocess.run(["scripts/run1b.sh"], cwd=ROOT, check=True)
+    shots = dict(os.environ, RUN="run1b")
+    while alive("shots-run1b"):	# it leaves on its own once the run has gone
         if time.time() - stopped_at > 60:
             break
         time.sleep(1)
-    subprocess.run(["scripts/dashboard_shots.sh"], cwd=ROOT, check=True)
+    subprocess.run(["scripts/dashboard_shots.sh"], cwd=ROOT, check=True, env=shots)
 
 
 def pair(prompt: str, answer: str) -> str:
@@ -194,20 +224,21 @@ def keep_weights(src: Path, dst: Path) -> None:
 
 
 def tuned_copy(level: str) -> Path:
-    return ROOT / f"models/run555m-{step_slug(level)}.bin"
+    return ROOT / f"models/run1b-{step_slug(level)}.bin"
 
 
 def finetune(level: str) -> None:
-    """The fine-tune of scripts/run555m.sh, on a separate output."""
+    """A short chat fine-tune of the save, on a separate output, with the
+    recipe and memory flags of scripts/run1b.sh (Muon state needs --muon)."""
     with open(LOGS / "checks-finetune.log", "ab") as log:
         subprocess.run(
             [str(ANNI), "lm", "train", "--resume", str(MODEL), "--out", str(tuned_copy(level)),
-             "--force", "--data", "data/chat100k_train_mids.bin",
-             "--val-data", "data/chat100k_val_mids.bin", "--tokenizer", "bpe",
+             "--force", "--data", CHAT_TRAIN,
+             "--val-data", CHAT_VAL, "--tokenizer", "bpe",
              "--vocab", VOCAB, "--window", str(WINDOW), "--stride", str(WINDOW),
              "--batch", "2", "--grad-accum", "64", "--epochs", "2", "--lr", "5e-5",
              "--lr-decay", "none", "--grad-clip", "1.0", "--weight-decay", "0.1",
-             "--flash-attn", "--bf16", "--eval-every", "1", "--eval-windows", "256",
+             *RUN_FLAGS, "--eval-every", "1", "--eval-windows", "256",
              "--seed", "2", "-d"],
             cwd=ROOT, stdout=log, stderr=log, check=True)
 
@@ -242,15 +273,6 @@ def summary(data: bytes) -> str:
     return ", ".join(parts)
 
 
-def save_title(giga: float) -> str | None:
-    """The summary line of the save at `giga` billion tokens."""
-    data = (LOGS / "pretrain.log").read_bytes()
-    for m in SAVED.finditer(data):
-        if round(int(m[2]) * WINDOW / 1e9, 3) == giga:
-            return summary(data[:m.end()])
-    return None
-
-
 def hellaswag(step: str, model: Path, title: str) -> None:
     """Add a row for `step`, an error row if it fails: the training must go on."""
     say(f"hellaswag on {model.name}, as {step}")
@@ -275,12 +297,6 @@ def hellaswag(step: str, model: Path, title: str) -> None:
 
 
 def bench(level: str, title: str) -> None:
-    """Score this level, and first the older weights that have no score yet."""
-    tried = {row["step"] for row in hellaswag_rows() if "error" not in row}
-    for step, (path, giga) in EARLIER_WEIGHTS.items():
-        earlier = save_title(giga)
-        if step not in tried and earlier and (ROOT / path).exists():
-            hellaswag(step, ROOT / path, earlier)
     hellaswag(level, MODEL, title)
 
 
@@ -289,8 +305,8 @@ def run_level(level: str) -> None:
     say(f"level {level}")
     failed = None
     if level != FINAL_STEP:
-        keep_weights(MODEL, ROOT / f"models/run555m-base-{step_slug(level)}.bin")
-    if level in TUNED and level != FINAL_STEP:
+        keep_weights(MODEL, ROOT / f"models/run1b-base-{step_slug(level)}.bin")
+    if level in TUNED:
         try:
             finetune(level)
         except (OSError, subprocess.SubprocessError) as e:
@@ -306,7 +322,7 @@ def run_level(level: str) -> None:
             if tuned and failed:
                 raise failed
             if tuned:
-                body = chat(CHAT if level == FINAL_STEP else tuned_copy(level), KINDS[kind])
+                body = chat(tuned_copy(level), KINDS[kind])
             else:
                 body = generate(MODEL, KINDS[kind])
         except (OSError, subprocess.SubprocessError) as e:
@@ -316,7 +332,7 @@ def run_level(level: str) -> None:
             f"{line}, tested {time.strftime('%-d %b %H:%M')}\n\n{body}\n", encoding="utf-8")
     part.rename(TESTS / f"{time.strftime('%Y%m%d-%H%M')}-{step_slug(level)}")
     bench(level, title)
-    if level in TUNED and level != FINAL_STEP and not failed:
+    if level in TUNED and not failed:
         copy = tuned_copy(level)
         keep_weights(copy, copy)
         copy.with_name(copy.name + ".best").unlink(missing_ok=True)
@@ -346,6 +362,9 @@ def follow() -> None:
             pos = f.tell()
         save = saves(data)
         reached = [m[0] for m in MILESTONES if m[2] and save and save[1] >= m[2]]
+        if PRETRAINED.exists() and not trainer():
+            run_level(FINAL_STEP)
+            break
         if reached and not done(reached[-1]):
             stopped_at = time.time()
             say(f"stopping the run after the {save[0]}")
@@ -355,8 +374,6 @@ def follow() -> None:
             finally:
                 start_run()
                 say("run restarted")
-        if (LOGS / ".chat").exists():
-            run_level(FINAL_STEP)
         time.sleep(20)
     say("all tests done")
 

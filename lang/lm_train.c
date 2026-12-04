@@ -96,6 +96,11 @@ static void *g_progress_ud;
 static train_control *g_train_ctl;
 static int g_train_stopped;	/* last run ended early on quit_save */
 static long g_eval_every_tokens;	/* 0 = no token-based held-out eval */
+/* Timed generation samples (lm_train_set_samples). */
+static double g_sample_sec;
+static char g_sample_prompts[1024];
+static int g_sample_new = 48;
+static char g_sample_path[1024];
 static double g_eval_bytes_per_token;	/* of the eval windows; 0 = unknown */
 static int g_warmup_steps;
 static int g_decay_steps;
@@ -152,6 +157,16 @@ int lm_train_stopped(void)
 void lm_train_set_eval_every_tokens(long tokens)
 {
 	g_eval_every_tokens = tokens > 0 ? tokens : 0;
+}
+
+void lm_train_set_samples(double minutes, const char *prompts, int max_new,
+	const char *path)
+{
+	g_sample_sec = minutes > 0.0 && prompts && path ? minutes * 60.0 : 0.0;
+	snprintf(g_sample_prompts, sizeof(g_sample_prompts), "%s",
+	    prompts ? prompts : "");
+	snprintf(g_sample_path, sizeof(g_sample_path), "%s", path ? path : "");
+	g_sample_new = max_new > 0 ? max_new : 48;
 }
 
 void lm_train_set_eval_bytes_per_token(double bytes)
@@ -1407,6 +1422,112 @@ static void json_str(FILE *fp, const char *s)
 	fputc('"', fp);
 }
 
+/*
+** Greedy continuation of PROMPT by up to MAX_NEW tokens into OUT, with one
+** full forward per token on the current weights (no KV cache: the device
+** decoder has no RoPE). Never uploads host weights: in training the device
+** copy is the current one. Returns the tokens generated, or -1.
+*/
+static int train_sample_one(lm *model, const char *prompt, int max_new,
+	char *out, int cap)
+{
+	int ids[LM_MAX_CTX];
+	char piece[1024];
+	lm_cache *c;
+	vec *logits;
+	int n;
+	int len;
+	int pn;
+	int i;
+	int v;
+	int best;
+
+	out[0] = '\0';
+	n = lm_encode(model, prompt, ids, LM_MAX_CTX);
+	logits = vec_create(model->vocab_size);
+	if (n <= 0 || !logits) {
+		vec_free(&logits);
+		return -1;
+	}
+	len = 0;
+	for (i = 0; i < max_new && n < LM_MAX_CTX; i++) {
+		c = lm_cache_create(n);
+		if (!c || lm_forward_cache(model, ids, n, c) != 0
+		    || lm_logits_at(logits, model, c->hidden, n - 1) != 0) {
+			lm_cache_free(&c);
+			vec_free(&logits);
+			return -1;
+		}
+		lm_cache_free(&c);
+		best = 0;
+		for (v = 1; v < logits->n; v++)
+			if (logits->data[v] > logits->data[best])
+				best = v;
+		if (best == VOCAB_EOS)
+			break;
+		ids[n++] = best;
+		pn = lm_decode(model, &best, 1, piece, (int)sizeof(piece));
+		if (pn < 0 || len + pn >= cap)
+			break;
+		memcpy(out + len, piece, (size_t)pn);
+		len += pn;
+		out[len] = '\0';
+	}
+	vec_free(&logits);
+	return i;
+}
+
+/*
+** Timed samples: each prompt of g_sample_prompts continued greedily, one
+** JSON line per prompt appended to g_sample_path and one log line each.
+** Runs between optimizer steps; the captured step graph is recaptured after.
+*/
+static void train_sample_report(lm *model, lm_adam *opt, long at)
+{
+	char prompts[sizeof(g_sample_prompts)];
+	char text[4096];
+	char msg[600];
+	char *p;
+	char *bar;
+	FILE *fp;
+	time_t now;
+	int k;
+
+	if (!model || !g_sample_path[0])
+		return;
+	if (opt)
+		lm_adam_sync_host(opt);
+	fp = fopen(g_sample_path, "a");
+	if (!fp)
+		return;
+	now = time(NULL);
+	snprintf(prompts, sizeof(prompts), "%s", g_sample_prompts);
+	for (p = prompts; p && *p; p = bar) {
+		bar = strchr(p, '|');
+		if (bar)
+			*bar++ = '\0';
+		if (!*p)
+			continue;
+		if (train_sample_one(model, p, g_sample_new, text,
+		    (int)sizeof(text)) < 0)
+			snprintf(text, sizeof(text), "(generation failed)");
+		fprintf(fp, "{\"time\": %ld, \"tokens\": %ld, \"prompt\": ",
+		    (long)now, at);
+		json_str(fp, p);
+		fputs(", \"text\": ", fp);
+		json_str(fp, text);
+		fputs("}\n", fp);
+		for (k = 0; text[k]; k++)
+			if (text[k] == '\n' || text[k] == '\r')
+				text[k] = ' ';
+		snprintf(msg, sizeof(msg), "sample at %ld tokens: %.120s|%.400s", at,
+		    p, text);
+		dbg_stamp(msg);
+	}
+	fclose(fp);
+	lm_graph_invalidate();
+}
+
 int lm_eval_run(const char *model_path, const char *const *data, int n_data,
 	int window, int k, const char *json_path, lm_eval_result *res)
 {
@@ -1757,6 +1878,7 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 	int done_steps;
 	long tokens_done;
 	long eval_mark = -1;	/* last eval multiple of g_eval_every_tokens */
+	double sample_last = -1.0;	/* wall_sec() of the last samples */
 	long at_now = 0;	/* tokens since the start of the run */
 	int epoch_num;
 	int *order;
@@ -2100,6 +2222,13 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 				tp.epoch_done = idx;
 				tp.done_steps = done_steps;
 				tp.tokens_done = tokens_done;
+				if (g_sample_sec > 0.0 && (sample_last < 0.0
+				    || wall_sec() - sample_last >= g_sample_sec)) {
+					train_sample_report(model, opt,
+					    ((long)(epoch_base + ep) * nw + idx)
+					    * (long)ds->window);
+					sample_last = wall_sec();
+				}
 				if (val && g_eval_every_tokens > 0) {
 					long at = ((long)(epoch_base + ep) * nw
 					    + idx) * (long)ds->window;

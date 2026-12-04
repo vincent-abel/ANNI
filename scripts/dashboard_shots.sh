@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Keep screenshots of the dashboard while run555m lives, so its last state
-# survives the end of the run. Runs in its own tmux session, which leaves
-# scripts/run555m.sh alone.
+# Keep screenshots of the dashboard while the run RUN (default run1b) lives,
+# so its last state survives the end of the run. Runs in its own tmux
+# session, which leaves scripts/RUN.sh alone.
 #
-#   scripts/dashboard_shots.sh             # start tmux session shots555m
-#   scripts/dashboard_shots.sh --now NAME  # one screenshot, logs/run555m/shots/NAME.png
+#   scripts/dashboard_shots.sh             # start tmux session shots-RUN
+#   scripts/dashboard_shots.sh --now NAME  # one screenshot, logs/RUN/shots/NAME.png
 #
 # latest.png is replaced every hour, YYYY-MM-DD.png is kept once a day,
 # final-pretrain.png and final-chat.png are taken when those steps end, and
@@ -14,9 +14,10 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
-LOGS=logs/run555m
+RUN=${RUN:-run1b}
+LOGS=logs/$RUN
 SHOTS=$LOGS/shots
-SESSION=shots555m
+SESSION=shots-$RUN
 CHROME=${CHROME:-google-chrome}
 mkdir -p "$SHOTS"
 
@@ -41,7 +42,7 @@ if [ "${1:-}" != "--inside" ]; then
 		echo "shots: already running in tmux session $SESSION"
 		exit 0
 	fi
-	tmux new-session -d -s "$SESSION" "$ROOT/scripts/dashboard_shots.sh --inside 2>&1 | tee -a $ROOT/$SHOTS/shots.log"
+	tmux new-session -d -s "$SESSION" "env RUN=$RUN $ROOT/scripts/dashboard_shots.sh --inside 2>&1 | tee -a $ROOT/$SHOTS/shots.log"
 	echo "shots: started tmux session $SESSION"
 	exit 0
 fi
@@ -55,7 +56,7 @@ while :; do
 		shot final-chat
 		exit 0
 	fi
-	if ! tmux has-session -t "=run555m" 2>/dev/null; then
+	if ! tmux has-session -t "=$RUN" 2>/dev/null; then
 		shot final-stopped
 		exit 0
 	fi

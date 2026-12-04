@@ -45,12 +45,15 @@ CURVE_EVERY = 10 * 131072	# tokens between rows, 10 steps of the run
 # A resume seeds the trainer's loss average with the loss of the first tokens
 # of the dataset, far above the real one; 5 time constants of that average.
 RESUME_SETTLE = 13_000_000
-# The 555M run's shape and recipe; a run with a manifest (OUT.manifest.json,
-# found from the "out=" of the trainer's params line) replaces them.
-RUN = {"d": 1536, "f": 6272, "blocks": 14, "vocab": 100000, "heads": 24,
-       "ctx": 2048, "swiglu": False, "final_norm": False,
-       "schedule": "warmup 1,000, cosine", "optimizer": "Adam",
-       "adam": "beta2 0.95, weight decay 0.1", "clip": "1.0"}
+# The 1B run's shape and recipe (scripts/run1b.sh); a run with a manifest
+# (OUT.manifest.json, found from the "out=" of the trainer's params line)
+# replaces them.
+RUN = {"d": 1536, "f": 4096, "blocks": 30, "vocab": 100000, "heads": 12,
+       "ctx": 1024, "swiglu": True, "final_norm": True,
+       "schedule": "warmup 1,000, wsd, decay 0.15 of 15.6 G tokens",
+       "optimizer": "Muon + Adam, BF16 masters",
+       "adam": "beta2 0.95, weight decay 0.1", "clip": "1.0", "budget": 15_600_000_000,
+       "precision": "BF16, FP8 matmuls, flash attention, CUDA graphs, checkpointed activations"}
 OUT_ARG = re.compile(rb" out=(\S+)")
 
 
@@ -67,6 +70,7 @@ def load_manifest(out: str) -> bool:
                heads=sh.get("n_heads", RUN["heads"]),
                swiglu=bool(arch.get("swiglu")), final_norm=bool(arch.get("final_norm")))
     if sch:
+        RUN["budget"] = int(sch.get("token_budget") or 0)
         kind = sch.get("kind", "?")
         text = f"warmup {sch.get('warmup_steps', 0):,}, {kind}"
         if kind == "wsd":
@@ -79,29 +83,54 @@ def load_manifest(out: str) -> bool:
         RUN["optimizer"] = name
         RUN["adam"] = f"beta2 {opt.get('beta2', 0):g}, weight decay {opt.get('weight_decay', 0):g}"
         RUN["clip"] = f"{opt.get('grad_clip', 0):g}"
+    argv = m.get("argv") or []
+    if argv:
+        parts = ["BF16" if "--bf16" in argv else "FP32"]
+        parts += [label for flag, label in (
+            ("--fp8", "FP8 matmuls"), ("--flash-attn", "flash attention"),
+            ("--cuda-graphs", "CUDA graphs"), ("--act-checkpoint", "checkpointed activations"))
+            if flag in argv]
+        RUN["precision"] = ", ".join(parts)
     return True
-# Rough estimates, in tokens so they follow the real speed, set from the samples
-# of this run. The last value is the expected training loss, extended from its
-# curve.
+
+
+def param_count() -> int:
+    """As lm_param_count: SwiGLU's W1 is d x 2f with a 2f bias; every norm
+    stores a gain and a bias (RMSNorm keeps its bias at zero)."""
+    d, f, v, nb = RUN["d"], RUN["f"], RUN["vocab"], RUN["blocks"]
+    g = 2 if RUN["swiglu"] else 1
+    block = 4 * d * d + (g + 1) * d * f + g * f + d + 4 * d
+    return nb * block + d * v + v + (2 * d if RUN["final_norm"] else 0)
+
+
+# Rough estimates for the 1B run, in tokens so they follow the real speed,
+# extrapolated from the held-out curve of its 162M validation run (10x the
+# body, a 13x longer warmup, the WSD decay over the last 15%). Each row:
+# [name, description, tokens, expected held-out NLL, expected training NLL];
+# the training mix sits about 0.65 below the held-out one.
 MILESTONES = [
-    ["Recognizable words", "Mostly noise, with words and bits of code", 300_000_000, 3.7],
-    ["Readable text", "Rough sentences; continues what you write, does not answer",
-     600_000_000, 3.4],
-    ["First chat try", "Clumsy conversation, after about 45 min of chat fine-tune on a copy",
-     1_200_000_000, 3.1],
-    ["Simple answers", "Short answers that fit the question; facts often wrong",
-     2_500_000_000, 2.9],
-    ["Steady conversation", "Follows a request and stays on topic; still invents facts",
-     5_000_000_000, 2.75],
-    ["Useful answers", "Most easy questions right; small code that may work",
-     10_000_000_000, 2.55],
-    ["Final model", "The full result; the chat fine-tune follows on its own", None, 2.4],
+    ["Recognizable words", "Mostly noise and loops, with real words and bits of code",
+     200_000_000, 4.30, 3.65],
+    ["Readable text", "Grammatical sentences and short code; continues a prompt, does not answer",
+     500_000_000, 3.65, 3.00],
+    ["First chat try", "Multi-sentence continuations; clumsy conversation after a short chat fine-tune on a copy",
+     1_000_000_000, 3.40, 2.75],
+    ["Simple answers", "Stays on topic for a paragraph; short answers after chat fine-tune, facts often wrong",
+     2_500_000_000, 3.20, 2.55],
+    ["Steady conversation", "Coherent across most of the window; holds multi-turn chat, still invents facts",
+     5_000_000_000, 3.10, 2.45],
+    ["Useful answers", "Clean prose and small working functions; common facts and easy code right after fine-tune",
+     10_000_000_000, 3.00, 2.35],
+    ["Final model", "Full 15.6B run after the 15% WSD decay; ready for the final chat fine-tune",
+     None, 2.85, 2.20],
 ]
+SAMPLES_LIVE = 3	# the last reports of the trainer's samples shown live
+SAMPLE_EVERY = 3600	# the history keeps the first report of each hour
 RESUME = re.compile(rb"\[([\d-]+ [\d:]+)\] resuming epoch \d+ at window (\d+)/")
 # Next to the followed log (main sets them): logs/RUN/tests holds the samples
-# of scripts/run555m_checks.py, logs/RUN/hellaswag.jsonl one bench result per line.
-TESTS = ROOT / "logs/run555m/tests"
-HELLASWAG = ROOT / "logs/run555m/hellaswag.jsonl"
+# of scripts/run1b_checks.py, logs/RUN/hellaswag.jsonl one bench result per line.
+TESTS = ROOT / "logs/run1b/tests"
+HELLASWAG = ROOT / "logs/run1b/hellaswag.jsonl"
 TRAIN_ARGS = re.compile(rb"batch=(\d+) grad_accum=(\d+) lr=(\S+) window=(\d+)")
 EVAL = re.compile(rb"\] eval at (\d+) tokens: val NLL ([\d.]+) \+- ([\d.]+) \(ppl ([\d.]+)"
                   rb"(?:, ([\d.]+) bits/byte)?, (\d+) windows\)")
@@ -129,12 +158,10 @@ PROGRESS = re.compile(
 
 def run_params(args: tuple | None, total_tokens: int) -> list:
     """Groups of (label, value) for the top of the page."""
-    # As lm_param_count: SwiGLU's W1 is d x 2f with a 2f bias; every norm
-    # stores a gain and a bias (RMSNorm keeps its bias at zero).
     d, f, v, nb = RUN["d"], RUN["f"], RUN["vocab"], RUN["blocks"]
     g = 2 if RUN["swiglu"] else 1
     block = 4 * d * d + (g + 1) * d * f + g * f + d + 4 * d
-    total = nb * block + d * v + v + (2 * d if RUN["final_norm"] else 0)
+    total = param_count()
     n = lambda x: f"{x:,}"
     groups = [
         ["Model", [
@@ -166,7 +193,7 @@ def run_params(args: tuple | None, total_tokens: int) -> list:
         train.append(["Learning rate", f"{lr}, {RUN['schedule']}"])
     train += [["Optimizer", RUN["optimizer"]], ["Adam", RUN["adam"]],
               ["Gradient clip", RUN["clip"]],
-              ["Precision", "BF16, flash attention"]]
+              ["Precision", RUN["precision"]]]
     groups.append(["Training", train])
     return groups
 
@@ -306,6 +333,9 @@ class Log:
     def state(self) -> dict:
         with self.lock:
             last = dict(self.last)
+            if last and RUN["budget"]:	# the run ends at its token budget, not at the epoch's end
+                last["total_tokens"] = RUN["budget"]
+                last["total"] = RUN["budget"] // self.window
             if self.speed:
                 avg = sum(self.speed) / len(self.speed)
                 last["tok_s_avg"] = avg
@@ -354,6 +384,31 @@ def tests() -> tuple[list, dict]:
                 runs.append(path.read_text(encoding="utf-8").split("\n\n", 1))
     latest = [[name, *runs[0]] for name, runs in reversed(history.items()) if runs]
     return latest, history
+
+
+def samples(out: str) -> tuple[list, list]:
+    """Greedy samples the trainer writes to OUT.samples.jsonl, grouped by
+    report as {time, tokens, rows: [[prompt, text]]}: the last SAMPLES_LIVE,
+    newest first, and the first of each hour, newest first."""
+    path = ROOT / (out + ".samples.jsonl")
+    if not out or not path.exists():
+        return [], []
+    reports: list[dict] = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            r = json.loads(raw)
+        except ValueError:
+            continue	# a line the trainer is still writing
+        if not reports or (reports[-1]["time"], reports[-1]["tokens"]) != (r["time"], r["tokens"]):
+            reports.append({"time": r["time"], "tokens": r["tokens"], "rows": []})
+        reports[-1]["rows"].append([r["prompt"], r["text"]])
+    hourly, last = [], None
+    for r in reports:
+        hour = r["time"] // SAMPLE_EVERY
+        if hour != last:
+            hourly.append(r)
+            last = hour
+    return reports[-SAMPLES_LIVE:][::-1], hourly[::-1]
 
 
 def hellaswag_rows() -> list[dict]:
@@ -476,6 +531,8 @@ def snapshot(log: Log, session: str) -> dict:
     state["milestones"] = MILESTONES
     state["tests"], state["history"] = tests()
     state["hellaswag"] = hellaswag_rows()
+    state["samples"], state["sample_history"] = samples(log.out)
+    state["params"] = param_count()
     state["session"] = session
     state["pane"] = run(["tmux", "capture-pane", "-p", "-t",
                          f"={session}:", "-S", "-200"]).rstrip()
@@ -522,7 +579,7 @@ def make_handler(log: Log, session: str, page: bytes, control: Control):
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ANNI 555M</title>
+<title>ANNI training</title>
 <style>
 :root { --bg:#f4f4f2; --surface:#fcfcfb; --ink:#0b0b0b; --ink2:#52514e; --line:#e2e1dc;
   --series:#2a78d6; --trend:#d03b3b; --average:#2e9a55; --val:#b8650a; --term:#1a1a19; --termink:#f0efec; }
@@ -579,8 +636,8 @@ nav a.on { color:var(--ink); font-weight:600; border-bottom-color:var(--series);
 #ctlstate { font-weight:600; } #ctlmsg { color:var(--ink2); font-size:13px; flex-basis:100%; }
 .two { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:14px; }
 </style></head><body><main>
-<header><h1>ANNI 555M training</h1><div id="status">connecting</div></header>
-<nav id="tabs"><a href="#">Live</a><a href="#history">History</a><a href="#hellaswag">HellaSwag</a></nav>
+<header><h1 id="title">ANNI training</h1><div id="status">connecting</div></header>
+<nav id="tabs"><a href="#">Live</a><a href="#history">Checks</a><a href="#samples">Samples</a><a href="#hellaswag">HellaSwag</a></nav>
 <div id="live" class="view">
 <section class="card" id="ctl" hidden><div class="controls">
 <span id="ctlstate">-</span>
@@ -604,18 +661,27 @@ nav a.on { color:var(--ink); font-weight:600; border-bottom-color:var(--series);
 <div class="legend"><i style="background:var(--series)"></i>Loss<i style="background:var(--val)"></i>Held-out, ±1 standard error<i style="background:var(--trend)"></i>Mean trend<span id="slope"></span><span id="avglabel" style="margin-left:12px" hidden><i style="background:var(--average)"></i>Moving average</span></div>
 <div id="chart" class="chart"><svg id="svg" role="img" aria-label="Training loss over tokens"></svg><div id="tip" class="tip"></div></div></section>
 <section class="card"><h2>When to test the model (rough estimates)</h2><div style="overflow-x:auto"><table class="steps">
-<thead><tr><th>Step</th><th>What to expect</th><th class="num">Tokens</th><th class="num">Expected NLL</th><th class="num">When</th><th class="num">Check</th></tr></thead>
+<thead><tr><th>Step</th><th>What to expect</th><th class="num">Tokens</th><th class="num">Expected held-out NLL</th><th class="num">Expected training loss</th><th class="num">Held-out there</th><th class="num">When</th><th class="num">Check</th></tr></thead>
 <tbody id="steps"></tbody></table></div></section>
+<section class="card"><h2 id="samplestitle">Samples of the live model</h2>
+<p class="say">Greedy continuations the trainer writes every few minutes, from the weights of that step. The Samples tab keeps one report per hour.</p>
+<div id="samples"></div></section>
 <section class="two">
 <div class="card"><h2 id="panetitle">tmux</h2><pre id="pane"></pre></div>
 <div class="card"><h2>Trainer log</h2><pre id="log"></pre></div>
 </section>
 <section id="tests"></section></div>
 <div id="history" class="view" hidden><nav id="kinds"></nav><section id="hist"></section></div>
+<div id="samplehist" class="view" hidden><section class="card"><h2>Samples, one report per hour</h2>
+<div id="hourly"></div></section></div>
 <div id="bench" class="view" hidden><section class="card"><h2>HellaSwag at each step</h2>
 <p class="say">Choosing the right ending of a sentence among four, on 10,042 questions, by log-likelihood, without examples. Chance is 25 %. The score is the accuracy normalized by length, the usual headline number; raw accuracy is next to it.</p>
-<div style="overflow-x:auto"><table class="steps"><thead><tr><th>Step</th><th>Tested</th><th class="num">Tokens</th><th class="num">Training NLL</th><th class="num">Score</th><th class="num">Raw</th><th class="num">NLL/token of right endings</th><th class="num">Questions</th></tr></thead>
-<tbody id="benchrows"></tbody></table></div><p id="benchnone" class="say">No result yet: the first comes with the next step.</p></section></div></main>
+<div style="overflow-x:auto"><table class="steps"><thead><tr><th>Step</th><th>Tested</th><th class="num">Tokens</th><th class="num">Training NLL</th><th class="num">Score</th><th class="num">Raw</th><th class="num">NLL/token of right endings</th><th class="num">Questions</th><th class="num">GPT-3 size matched</th></tr></thead>
+<tbody id="benchrows"></tbody></table></div><p id="benchnone" class="say">No result yet: the first comes with the next step.</p></section>
+<section class="card"><h2>GPT-3 for comparison</h2>
+<p class="say">Zero-shot HellaSwag of each GPT-3 size, all trained on 300 B tokens (Brown et al. 2020, table 3.6). This run trains 1 B parameters on 15.6 B tokens: about 40 to 45 % is expected at the end. "GPT-3 size matched" above is the largest GPT-3 that the score reaches.</p>
+<div style="overflow-x:auto"><table class="steps"><thead><tr><th>GPT-3</th><th class="num">Parameters</th><th class="num">HellaSwag</th></tr></thead>
+<tbody id="gpt3rows"></tbody></table></div></section></div></main>
 <script>
 const BASE = "", SNAPSHOT = null;
 const $ = id => document.getElementById(id);
@@ -727,10 +793,12 @@ function result(title, text) {
 }
 const slug = name => name.toLowerCase().replaceAll(" ", "-");
 function route() {
-  const [tab, sub] = location.hash.slice(1).split("/"), old = tab === "history", bench = tab === "hellaswag";
-  $("live").hidden = old || bench; $("history").hidden = !old; $("bench").hidden = !bench;
-  [...$("tabs").children].forEach((a, i) => a.classList.toggle("on", i === (old ? 1 : bench ? 2 : 0)));
-  if (!old) { if (!bench) draw(); return; }
+  const [tab, sub] = location.hash.slice(1).split("/"), old = tab === "history", bench = tab === "hellaswag",
+    said = tab === "samples";
+  $("live").hidden = old || bench || said; $("history").hidden = !old; $("bench").hidden = !bench;
+  $("samplehist").hidden = !said;
+  [...$("tabs").children].forEach((a, i) => a.classList.toggle("on", i === (old ? 1 : said ? 2 : bench ? 3 : 0)));
+  if (!old) { if (!bench && !said) draw(); return; }
   const names = Object.keys(history), name = names.find(n => slug(n) === sub) || names[0];
   $("kinds").replaceChildren(...names.map(n => { const a = document.createElement("a");
     a.href = "#history/" + slug(n); a.textContent = `${n} (${history[n].length})`;
@@ -740,26 +808,52 @@ function route() {
     : [result("No test of this kind yet", "")]));
 }
 const pct = x => x == null ? "-" : (100 * x).toFixed(1) + " %";
+// GPT-3 zero-shot HellaSwag by size (Brown et al. 2020, table 3.6)
+const GPT3 = [["Small", "125 M", 33.7], ["Medium", "350 M", 43.6], ["Large", "760 M", 51.0], ["XL", "1.3 B", 54.7],
+  ["2.7B", "2.7 B", 62.8], ["6.7B", "6.7 B", 67.4], ["13B", "13 B", 70.9], ["175B", "175 B", 78.9]];
+$("gpt3rows").replaceChildren(...GPT3.map(row => { const r = document.createElement("tr");
+  row.forEach((text, i) => { const c = document.createElement("td"); c.textContent = i === 2 ? text.toFixed(1) + " %" : text;
+    if (i) c.className = "num"; r.append(c); }); return r; }));
+function matched(acc) { if (acc == null) return "-"; const m = GPT3.filter(g => 100 * acc >= g[2]).at(-1);
+  return m ? `${m[0]} (${m[1]})` : "below Small"; }
 function bench(rows) {
   $("benchrows").replaceChildren(...[...rows].reverse().map(b => { const r = document.createElement("tr");
     const cells = [b.step, b.tested, b.tokens == null ? "-" : b.tokens.toFixed(3) + " G",
       b.nll == null ? "-" : b.nll.toFixed(2), b.error ? "failed" : pct(b.acc_norm), pct(b.acc),
-      b.nll_token == null ? "-" : b.nll_token.toFixed(2), b.questions == null ? "-" : b.questions.toLocaleString("en")];
+      b.nll_token == null ? "-" : b.nll_token.toFixed(2), b.questions == null ? "-" : b.questions.toLocaleString("en"),
+      b.error ? "-" : matched(b.acc_norm)];
     cells.forEach((text, i) => { const c = document.createElement("td"); c.textContent = text;
       if (i > 1) c.className = "num"; if (i === 4 && b.error) c.title = b.error; r.append(c); });
     return r; }));
   $("benchnone").hidden = rows.length > 0;
 }
+function report(r) {
+  const c = document.createElement("div"), h = document.createElement("h3");
+  h.textContent = `${when(r.time)}, at ${(r.tokens / 1e9).toFixed(3)} G tokens`; c.append(h);
+  for (const [prompt, text] of r.rows) { const o = document.createElement("pre"), b = document.createElement("b");
+    o.className = "out"; b.textContent = prompt; o.append(b, document.createTextNode(text)); c.append(o); }
+  return c;
+}
+let samplesSeen = "";
+function samples(s) {
+  const seen = JSON.stringify([s.samples, s.sample_history.length]); if (seen === samplesSeen) return; samplesSeen = seen;
+  const none = t => { const p = document.createElement("p"); p.className = "say"; p.textContent = t; return p; };
+  $("samples").replaceChildren(...(s.samples.length ? s.samples.map(report) : [none("No sample yet: the first comes a few minutes after the start.")]));
+  $("hourly").replaceChildren(...(s.sample_history.length ? s.sample_history.map(report) : [none("No sample yet.")]));
+}
 function steps(s) {
   const p = s.progress;
   bench(s.hellaswag);
-  $("steps").replaceChildren(...s.milestones.map(([name, say, at, nll]) => {
+  $("steps").replaceChildren(...s.milestones.map(([name, say, at, held, train]) => {
     const goal = at || p.total_tokens, left = goal - p.tokens, r = document.createElement("tr");
     const secs = p.tok_s_avg ? left / p.tok_s_avg : null;
-    const cells = [name, say, goal ? (goal / 1e9).toFixed(2) + " G" : "-", "~" + nll.toFixed(1),
+    // the first held-out eval at or past the step's tokens
+    const seen = goal ? (s.evals || []).find(e => e[0] * 1e9 >= goal - 1) : null;
+    const cells = [name, say, goal ? (goal / 1e9).toFixed(2) + " G" : "-", "~" + held.toFixed(2), "~" + train.toFixed(2),
+      seen ? seen[1].toFixed(2) : "-",
       !goal ? "-" : left <= 0 ? "✓ Reached" : secs == null ? "-" : "in " + dur(secs) + ", " + when(s.now + secs)];
     cells.forEach((text, i) => { const c = document.createElement("td"); c.textContent = text;
-      c.className = ["", "say", "num", "num", "num"][i]; r.append(c); });
+      c.className = ["", "say", "num", "num", "num", "num", "num"][i]; r.append(c); });
     const c = document.createElement("td"); c.className = "num";
     c.textContent = s.history[name].length ? "✓ Tested" : left <= 0 && at ? "at next save" : "-";
     r.append(c); return r; }));
@@ -783,7 +877,9 @@ function show(s, label) {
     if (v) { $("val").textContent = v[1].toFixed(3) + " ± " + v[2].toFixed(3);
       $("valsay").textContent = `held-out log perplexity: ppl ${v[1] > 20 ? "-" : Math.exp(v[1]).toFixed(1)}` +
         (v[4] ? `, ${v[3] != null ? v[3].toFixed(3) + " bits/byte, " : ""}${v[4]} windows, at ${v[0].toFixed(2)} G tokens` : ""); }
-    steps(s); controls(s);
+    steps(s); samples(s); controls(s);
+    if (s.params) { const t = `ANNI ${s.params >= 1e9 ? (s.params / 1e9).toFixed(1) + "B" : Math.round(s.params / 1e6) + "M"} training`;
+      $("title").textContent = t; document.title = t; }
     follow($("pane"), s.pane || "(no tmux session)"); follow($("log"), s.log.join("\n"));
     if ((s.evals || []).length !== evals.length) { evals = s.evals || []; draw(); }
     if (s.points.length !== pts.length || s.resumes.length !== resumes.length ||
@@ -829,9 +925,9 @@ addEventListener("resize", draw); addEventListener("hashchange", route); draw();
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--session", default="run555m")
-    ap.add_argument("--log", default=str(ROOT / "logs/run555m/pretrain.log"))
-    ap.add_argument("--window", type=int, default=256)
+    ap.add_argument("--session", default="run1b")
+    ap.add_argument("--log", help="trainer log (default logs/SESSION/pretrain.log)")
+    ap.add_argument("--window", type=int, default=1024)
     ap.add_argument("--driver", help="run script that Restart starts "
                     "(default scripts/SESSION.sh)")
     ap.add_argument("--export", help="write a self-contained page and exit")
@@ -842,6 +938,7 @@ def main() -> int:
         print(f"http://{cfg['host']}:{cfg['port']}/")
         return 0
     global TESTS, HELLASWAG
+    args.log = args.log or str(ROOT / "logs" / args.session / "pretrain.log")
     TESTS = Path(args.log).parent / "tests"
     HELLASWAG = Path(args.log).parent / "hellaswag.jsonl"
     log = Log(Path(args.log), args.window, Path(args.log).parent / "curve.csv")

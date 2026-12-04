@@ -357,6 +357,21 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 		    "--ckpt-minutes", "0")));
 		lm_train_set_eval_every_tokens(atol(arg_value(argc, argv,
 		    "--eval-every-tokens", "0")));
+		{
+			static char spath[1024];
+			const char *sp = arg_value(argc, argv, "--out", NULL);
+
+			if (sp) {
+				snprintf(spath, sizeof(spath), "%s.samples.jsonl",
+				    sp);
+				lm_train_set_samples(atof(arg_value(argc, argv,
+				    "--sample-minutes", "0")),
+				    arg_value(argc, argv, "--sample-prompts",
+				    "The |Once upon a time|def main():|Il était une fois"),
+				    atoi(arg_value(argc, argv, "--sample-tokens",
+				    "48")), spath);
+			}
+		}
 		if (arg_flag(argc, argv, NULL, "--varlen"))
 			lm_train_set_varlen(1);
 		if (arg_flag(argc, argv, NULL, "--cuda-graphs"))
@@ -1696,6 +1711,7 @@ int main(int argc, char *argv[])
 		printf("                 [--batch N|auto] [--grad-accum K] [--vram-frac F]\n");
 		printf("                 [--seed N] [--eval-every N] [--eval-every-tokens N]\n");
 		printf("                 [--eval-windows M] [-y|--force] [-d|--debug]\n");
+		printf("                 [--sample-minutes M] [--sample-prompts \"A|B\"] [--sample-tokens N]\n");
 		printf("                 [--token-budget N] [--lr-schedule wsd|cosine|linear|none]\n");
 		printf("                 [--lr-warmup STEPS] [--decay-frac F] [--lr-min LR]\n");
 		printf("                 (wsd: warmup, constant, linear decay to --lr-min over\n");
