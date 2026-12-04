@@ -21,6 +21,21 @@ lm_shape lm_shape_cur = { LM_DEFAULT_D_MODEL, LM_DEFAULT_N_HEADS,
 static int g_shape_frozen;
 lm_arch lm_arch_cur = { 0, 0, 0, 0, 0, 100000.0f };
 static double g_z_loss;
+/*
+** lm_arch_cur.rope of the models of this process, taken at create time (one
+** recipe per process): RoPE gives the positions inside attention, so the
+** sinusoids are not added to the embeddings.
+*/
+static int g_lm_rope;
+/*
+** Mean z term (coef * mean lse^2 over the predicting rows) of the last
+** z-loss CE: 1 = g_z_last holds it (host CE), 2 = the device holds the sum
+** of lse^2 over g_z_rows rows (fetched only when asked).
+*/
+static int g_z_state;
+static double g_z_last;
+static double g_z_coef;
+static int g_z_rows;
 
 int lm_arch_set(const lm_arch *a)
 {
@@ -72,6 +87,17 @@ void lm_set_z_loss(double coef)
 double lm_z_loss(void)
 {
 	return g_z_loss;
+}
+
+double lm_z_loss_last(void)
+{
+	double s;
+
+	if (g_z_state == 1)
+		return g_z_last;
+	if (g_z_state == 2 && g_z_rows > 0 && gpu_r1b_z_fetch_sum(&s) == 0)
+		return g_z_coef * s / (double)g_z_rows;
+	return -1.0;
 }
 
 int lm_shape_set(int d_model, int n_heads, int d_ff, int n_blocks)
@@ -191,6 +217,7 @@ static lm *lm_create_with(vocab *v, bpe *tok, int tied)
 	if (tied)
 		model->embed = embed_create_tied(model->w_head, model->dw_head);
 	model->ln_f = lm_arch_cur.final_norm ? layernorm_create() : NULL;
+	g_lm_rope = lm_arch_cur.rope;
 	if (!model->embed || !model->tr || !model->w_head || !model->b_head
 	    || !model->dw_head || !model->db_head
 	    || (lm_arch_cur.final_norm && !model->ln_f)) {
@@ -393,10 +420,113 @@ lm_cache *lm_cache_create(int n)
 	return c;
 }
 
+/*
+** Final norm state of a cache. lm_cache (lm.h) has no field for it, so the
+** ln_f cache (x_hat, mean, inv_std of the last block's output) and the
+** gradient buffer in front of it live in this side table, keyed by the
+** cache and created on its first forward with a final norm; reused by every
+** later microbatch (no allocation inside a captured step).
+*/
+#define LNF_SLOTS	32
+
+typedef struct {
+	const lm_cache	*c;
+	ln_cache	*lnc;
+	mat		*dpre;
+} lnf_slot;
+
+static lnf_slot g_lnf[LNF_SLOTS];
+
+static lnf_slot *lnf_find(const lm_cache *c)
+{
+	int i;
+
+	for (i = 0; i < LNF_SLOTS; i++)
+		if (g_lnf[i].c == c)
+			return &g_lnf[i];
+	return NULL;
+}
+
+static void lnf_release(const lm_cache *c)
+{
+	lnf_slot *s = lnf_find(c);
+
+	if (!s)
+		return;
+	ln_cache_free(&s->lnc);
+	mat_free(&s->dpre);
+	s->c = NULL;
+}
+
+static lnf_slot *lnf_get(const lm_cache *c)
+{
+	lnf_slot *s = lnf_find(c);
+
+	if (s && s->lnc && s->lnc->T == c->n)
+		return s;
+	if (s)
+		lnf_release(c);
+	s = lnf_find(NULL);
+	if (!s) {
+		fprintf(stderr, "lm: more than %d live caches with a final norm\n",
+		    LNF_SLOTS);
+		return NULL;
+	}
+	s->lnc = ln_cache_create(c->n);
+	s->dpre = NULL;
+	if (!s->lnc)
+		return NULL;
+	s->c = c;
+	return s;
+}
+
+/*
+** hidden = ln_f(hidden) in place when the model has a final norm, x_hat
+** stored for the backward. On the device the output must be FP32 (the head
+** gathers its rows), which layernorm_forward_cache does not guarantee in
+** BF16 batch mode (it may write only the BF16 twin): gpu_r1b_ln_forward_fp32.
+*/
+static int lm_final_norm(lm *model, lm_cache *c)
+{
+	layernorm *ln;
+	ln_cache *lnc;
+	lnf_slot *s;
+	ann_real *xp;
+	ann_real *xh;
+
+	ln = model->ln_f;
+	if (!ln)
+		return 0;
+	s = lnf_get(c);
+	if (!s)
+		return -1;
+	lnc = s->lnc;
+	lnc->x_src = NULL;
+	if (!lnc->x_hat) {
+		lnc->x_hat = mat_create_dev(lnc->T, LM_D_MODEL);
+		if (!lnc->x_hat)
+			return -1;
+	}
+	mat_try_pin(c->hidden);
+	mat_try_pin(lnc->x_hat);
+	xp = mat_compute_ptr(c->hidden);
+	xh = mat_compute_ptr(lnc->x_hat);
+	if (xp && xh && xp == c->hidden->d_data
+	    && gpu_r1b_ln_forward_fp32(xp, xp, ln->gamma->data,
+	    ln->beta->data, xh, lnc->mean->data, lnc->inv_std->data, lnc->T,
+	    LM_D_MODEL, ln->eps) == 0) {
+		mat_mark_written(c->hidden, xp);
+		mat_mark_written(lnc->x_hat, xh);
+		return 0;
+	}
+	return layernorm_forward_cache(c->hidden, ln, lnc);
+}
+
 void lm_cache_free(lm_cache **c)
 {
 	if (!c || !*c)
 		return;
+	lnf_release(*c);
 	free((*c)->ids);
 	mat_free(&(*c)->hidden);
 	transformer_cache_free(&(*c)->trc);
@@ -421,10 +551,11 @@ int lm_forward_cache(lm *model, const int *ids, int n, lm_cache *c)
 		return -1;
 	if (embed_lookup(c->hidden, model->embed, ids, n) != 0)
 		return -1;
-	posenc_sinusoidal_add(c->hidden);
+	if (!g_lm_rope)
+		posenc_sinusoidal_add(c->hidden);
 	if (transformer_forward_cache(c->hidden, model->tr, c->trc) != 0)
 		return -1;
-	return 0;
+	return lm_final_norm(model, c);
 }
 
 int lm_forward(mat *hidden, const lm *model, const int *ids, int n)
@@ -523,6 +654,63 @@ static void head_bias_add(lm *model, mat *delta, int rows)
 }
 
 /*
+** Host z-loss CE over the logits rows of delta (bias added): per target row,
+** lse = log sum exp(logits), p = softmax, delta = p - onehot + 2 coef lse p
+** (the gradient of CE + coef lse^2), db_head += delta; masked rows get zero.
+** *ce_sum = the plain CE summed over target rows (z is a training term only).
+*/
+static int ce_rows_host_z(lm *model, mat *delta, const int *tgt, int rows,
+	double coef, double *ce_sum)
+{
+	ann_real *row;
+	double m;
+	double s;
+	double lse;
+	double g;
+	double p;
+	double z_sum;
+	int n;
+	int V;
+	int t;
+	int v;
+
+	if (mat_ensure_host(delta) != 0)
+		return -1;
+	V = model->vocab_size;
+	*ce_sum = 0.0;
+	z_sum = 0.0;
+	n = 0;
+	for (t = 0; t < rows; t++) {
+		row = &delta->data[(size_t)t * V];
+		if (tgt[t] < 0) {
+			memset(row, 0, (size_t)V * sizeof(ann_real));
+			continue;
+		}
+		m = row[0];
+		for (v = 1; v < V; v++)
+			if (row[v] > m)
+				m = row[v];
+		s = 0.0;
+		for (v = 0; v < V; v++)
+			s += exp((double)row[v] - m);
+		lse = m + log(s);
+		p = exp((double)row[tgt[t]] - lse);
+		*ce_sum += -log(p < 1e-12 ? 1e-12 : p);
+		z_sum += lse * lse;
+		n++;
+		g = 1.0 + 2.0 * coef * lse;
+		for (v = 0; v < V; v++)
+			row[v] = (ann_real)(exp((double)row[v] - lse) * g);
+		row[tgt[t]] -= 1.0f;
+		for (v = 0; v < V; v++)
+			model->db_head->data[v] += row[v];
+	}
+	g_z_last = n > 0 ? coef * z_sum / (double)n : 0.0;
+	mat_host_dirty(delta);
+	return 0;
+}
+
+/*
 ** Shared CE core: hv is rows x D (hidden of the predicting positions), tgt[t]
 ** the target of row t. Fills dhv (rows x D, host view) with dL/dhidden and
 ** accumulates dW_head / db_head. Also used by the packed path with gathered rows.
@@ -542,9 +730,11 @@ static int ce_rows_backward(lm *model, const mat *hv, const int *tgt, int rows,
 	ann_real *ce_dp;	/* fused: logits buffer now holding the BF16 delta */
 	int bias_pending;	/* head bias left to the fused CE kernel */
 	int rc;
+	double zc;	/* z-loss coefficient, 0 = off (the legacy steps) */
 
 	ce_dp = NULL;
 	bias_pending = 0;
+	zc = g_z_loss;
 	V = model->vocab_size;
 	n_valid = 0;
 	/*
@@ -572,9 +762,44 @@ static int ce_rows_backward(lm *model, const mat *hv, const int *tgt, int rows,
 		** FP32 add, one 268 MB pass fewer); added here when it is off
 		** and before the FP32 steps when it does not apply.
 		*/
-		bias_pending = gpu_ce_bias_fused();
+		bias_pending = zc > 0.0 ? 0 : gpu_ce_bias_fused();
 		if (!bias_pending)
 			head_bias_add(model, delta, rows);
+	}
+
+	/*
+	** z-loss: the log-sum-exp of each row is needed with the softmax, so
+	** softmax, CE, delta and z term are one pass of their own (device
+	** kernel, else host rows) instead of steps 2 and 3 below.
+	*/
+	if (zc > 0.0) {
+		ann_real *dp = mat_compute_ptr(delta);
+
+		ce_sum = -1.0;
+		rc = dp && dp == delta->d_data
+		    ? gpu_r1b_ce_zloss(dp, tgt, rows, V, zc,
+		    model->db_head->data, mean_ce_out ? &ce_sum : NULL) : -1;
+		if (rc == -2)
+			goto fail;
+		if (rc == 0) {
+			mat_mark_written(delta, dp);
+			g_z_state = 2;
+			g_z_coef = zc;
+			g_z_rows = n_valid;
+			if (mean_ce_out)
+				*mean_ce_out = n_valid > 0 && ce_sum >= 0.0
+				    ? ce_sum * (double)rows / (double)n_valid
+				    : -1.0;
+			goto gemms;
+		}
+		if (tgt_dev || ce_rows_host_z(model, delta, tgt, rows, zc,
+		    &ce_sum) != 0)
+			goto fail;
+		g_z_state = 1;
+		if (mean_ce_out)
+			*mean_ce_out = n_valid > 0 ? ce_sum / (double)n_valid
+			    : -1.0;
+		goto gemms;
 	}
 
 	/*
@@ -586,7 +811,7 @@ static int ce_rows_backward(lm *model, const mat *hv, const int *tgt, int rows,
 		ann_real *dp = mat_compute_ptr(delta);
 
 		ce_sum = -1.0;
-		rc = dp && dp == delta->d_data
+		rc = zc == 0.0 && dp && dp == delta->d_data
 		    ? gpu_ce_softmax_delta_bf16(dp, tgt, rows, V,
 		    bias_pending ? model->b_head->data : NULL,
 		    model->db_head->data, mean_ce_out ? &ce_sum : NULL) : -1;
@@ -753,6 +978,23 @@ int lm_backward(lm *model, const mat *dhidden, const lm_cache *c)
 
 	if (!model || !dhidden || !c || !c->trc)
 		return -1;
+	/* Final norm: dhidden is the gradient of its output; the blocks get its input's. */
+	if (model->ln_f) {
+		lnf_slot *s = lnf_find(c);
+
+		if (!s || !s->lnc)
+			return -1;
+		if (!s->dpre) {
+			s->dpre = mat_create_dev(c->n, LM_D_MODEL);
+			if (!s->dpre)
+				return -1;
+			mat_try_pin(s->dpre);
+		}
+		if (layernorm_backward(s->dpre, dhidden, model->ln_f, s->lnc)
+		    != 0)
+			return -1;
+		dhidden = s->dpre;
+	}
 	if (lm_mb_nosync_on()) {
 		const mat *g;
 
@@ -830,7 +1072,7 @@ int lm_forward_cache_packed(lm *model, const int *ids, int B, int T,
 	if (embed_lookup(c->hidden, model->embed, ids, n) != 0)
 		return -1;
 	/* S2: GPU posenc when hidden is device-resident after embed gather. */
-	{
+	if (!g_lm_rope) {
 		ann_real *hp = mat_compute_ptr(c->hidden);
 
 		if (!hp
@@ -845,7 +1087,9 @@ int lm_forward_cache_packed(lm *model, const int *ids, int B, int T,
 		} else
 			mat_mark_written(c->hidden, hp);
 	}
-	return transformer_forward_cache(c->hidden, model->tr, c->trc);
+	if (transformer_forward_cache(c->hidden, model->tr, c->trc) != 0)
+		return -1;
+	return lm_final_norm(model, c);
 }
 
 /*
