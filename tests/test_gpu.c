@@ -18,6 +18,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include "attn.h"
 #include "decode.h"
@@ -362,10 +363,12 @@ static void test_checkpoint_round_trip(void)
 	double n_before;
 	double n_after;
 	double n_after2;
-	const char *path = "/tmp/test_gpu_ckpt.bin";
+	char path[64];
 	int ep = 0;
 	int st = 0;
 
+	/* Per-process names: several worktrees may run this suite at once. */
+	snprintf(path, sizeof(path), "/tmp/test_gpu_ckpt_%ld.bin", (long)getpid());
 	rig_open(&r, GPU_PREC_BF16);
 	lm_adam_zero_grad(r.m);
 	microbatch(&r, 777u, 1);
@@ -381,12 +384,14 @@ static void test_checkpoint_round_trip(void)
 	assert(lm_save_checkpoint(r.m, r.opt, 1, 2, path) == 0);
 	/* B7: the chunked m/v writer must emit the per-value writer's bytes. */
 	{
-		const char *p2 = "/tmp/test_gpu_ckpt_ref.bin";
+		char p2[64];
 		FILE *f1;
 		FILE *f2;
 		int c1;
 		int c2b;
 
+		snprintf(p2, sizeof(p2), "/tmp/test_gpu_ckpt_ref_%ld.bin",
+		    (long)getpid());
 		setenv("ANN_CKPT_CHUNKED", "0", 1);
 		assert(lm_save_checkpoint(r.m, r.opt, 1, 2, p2) == 0);
 		unsetenv("ANN_CKPT_CHUNKED");
