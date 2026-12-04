@@ -41,16 +41,21 @@ ffn *ffn_create(void)
 	ffn *f;
 	int i;
 	int n;
+	int w1_cols;
 
 	f = malloc(sizeof(ffn));
 	if (!f)
 		return NULL;
-	f->w1 = mat_create(LM_D_MODEL, LM_D_FF);
-	f->b1 = vec_create(LM_D_FF);
+	/* The recipe is read once here; forward and backward use f->swiglu. */
+	f->swiglu = lm_arch_cur.swiglu != 0;
+	/* SwiGLU: gate | up side by side, so one GEMM computes both halves. */
+	w1_cols = f->swiglu ? 2 * LM_D_FF : LM_D_FF;
+	f->w1 = mat_create(LM_D_MODEL, w1_cols);
+	f->b1 = vec_create(w1_cols);
 	f->w2 = mat_create(LM_D_FF, LM_D_MODEL);
 	f->b2 = vec_create(LM_D_MODEL);
-	f->dw1 = mat_create(LM_D_MODEL, LM_D_FF);
-	f->db1 = vec_create(LM_D_FF);
+	f->dw1 = mat_create(LM_D_MODEL, w1_cols);
+	f->db1 = vec_create(w1_cols);
 	f->dw2 = mat_create(LM_D_FF, LM_D_MODEL);
 	f->db2 = vec_create(LM_D_MODEL);
 	if (!f->w1 || !f->b1 || !f->w2 || !f->b2
@@ -63,8 +68,20 @@ ffn *ffn_create(void)
 		f->w1->data[i] = ffn_rand_weight();
 	vec_fill(f->b1, 0.0);
 	n = f->w2->rows * f->w2->cols;
-	for (i = 0; i < n; i++)
-		f->w2->data[i] = ffn_rand_weight();
+	if (lm_arch_is_legacy()) {
+		for (i = 0; i < n; i++)
+			f->w2->data[i] = ffn_rand_weight();
+	} else {
+		/*
+		** run1b: W2 writes into the residual stream, which sums 2 L
+		** such outputs (attention and FFN of every block); 1/sqrt(2 L)
+		** keeps the variance of the sum independent of the depth.
+		*/
+		double s = 1.0 / sqrt(2.0 * (double)LM_N_BLOCKS);
+
+		for (i = 0; i < n; i++)
+			f->w2->data[i] = ffn_rand_weight() * s;
+	}
 	vec_fill(f->b2, 0.0);
 	ffn_zero_grad(f);
 	/* G1: persistent device twins for weights and grads (no-op on CPU). */
@@ -124,15 +141,161 @@ ffn_cache *ffn_cache_create(int T)
 	return c;
 }
 
-/* The pre-activation buffer of the fallback paths, created on demand. */
-static mat *ffn_pre_act(ffn_cache *c)
+/*
+** The pre-activation buffer (ReLU fallback paths: D_FF columns; SwiGLU:
+** 2 D_FF), created on demand with the width of the ffn that runs.
+*/
+static mat *ffn_pre_act_w(ffn_cache *c, int cols)
 {
+	if (c->pre_act && c->pre_act->cols != cols)
+		mat_free(&c->pre_act);
 	if (!c->pre_act) {
-		c->pre_act = mat_create_dev(c->T, LM_D_FF);
+		c->pre_act = mat_create_dev(c->T, cols);
 		if (c->pre_act)
 			mat_try_pin(c->pre_act);
 	}
 	return c->pre_act;
+}
+
+static mat *ffn_pre_act(ffn_cache *c)
+{
+	return ffn_pre_act_w(c, LM_D_FF);
+}
+
+static double ffn_sigmoid(double x)
+{
+	return 1.0 / (1.0 + exp(-x));
+}
+
+/*
+** SwiGLU hidden: pre = x W1 + b1 (gate | up, one GEMM, kept for the
+** backward), hidden = SiLU(gate) * up (GPU kernel, else host loop).
+*/
+static int ffn_swiglu_forward(const mat *x, ffn *f, ffn_cache *c)
+{
+	const int F = LM_D_FF;
+	const int T = x->rows;
+	mat *pre;
+	ann_real *pp;
+	ann_real *hp;
+	int bias_fused;
+	int t;
+	int j;
+
+	pre = ffn_pre_act_w(c, 2 * F);
+	if (!pre)
+		return -1;
+	mat_try_pin(pre);
+	bias_fused = (gpu_mat_mul_bias(pre, x, f->w1, f->b1->data) == 0);
+	if (!bias_fused && mat_mul(pre, x, f->w1) != 0)
+		return -1;
+	pp = mat_compute_ptr(pre);
+	hp = mat_compute_ptr(c->hidden);
+	if (pp && hp && gpu_swiglu_fwd(hp, pp, bias_fused ? NULL : f->b1->data,
+	    T, F) == 0) {
+		if (!bias_fused)
+			mat_mark_written(pre, pp);
+		mat_mark_written(c->hidden, hp);
+		return 0;
+	}
+	if (mat_ensure_host(pre) != 0 || mat_ensure_host(c->hidden) != 0
+	    || !pre->data || !c->hidden->data)
+		return -1;
+	for (t = 0; t < T; t++) {
+		ann_real *pr = pre->data + (size_t)t * 2 * F;
+		ann_real *hr = c->hidden->data + (size_t)t * F;
+
+		for (j = 0; j < F; j++) {
+			double g;
+			double u;
+
+			if (!bias_fused) {
+				pr[j] += f->b1->data[j];
+				pr[F + j] += f->b1->data[F + j];
+			}
+			g = pr[j];
+			u = pr[F + j];
+			hr[j] = (ann_real)(g * ffn_sigmoid(g) * u);
+		}
+	}
+	if (!bias_fused)
+		mat_host_dirty(pre);
+	mat_host_dirty(c->hidden);
+	return 0;
+}
+
+/*
+** SwiGLU backward from dh = dout W2^T: dpre = (dgate | dup), then
+** dW1 += x^T dpre, db1 += colsum(dpre), dx = dpre W1^T. dpre is one
+** buffer shared by every block (the backward is serial), like dh.
+*/
+static int ffn_swiglu_backward(mat *dx, mat *dh, ffn *f, const ffn_cache *c)
+{
+	static mat *s_dpre;
+	static int s_dpre_T;
+	const int F = LM_D_FF;
+	const int T = c->T;
+	mat *dpre;
+	ann_real *dp;
+	const ann_real *dhp;
+	const ann_real *pp;
+	int t;
+	int j;
+
+	if (!c->pre_act || c->pre_act->cols != 2 * F || c->pre_act->rows != T)
+		return -1;
+	if (!s_dpre || s_dpre_T != T || s_dpre->cols != 2 * F) {
+		mat_free(&s_dpre);
+		s_dpre = mat_create_dev(T, 2 * F);
+		s_dpre_T = s_dpre ? T : 0;
+		if (s_dpre)
+			mat_try_pin(s_dpre);
+	}
+	dpre = s_dpre;
+	if (!dpre)
+		return -1;
+	dp = mat_compute_ptr(dpre);
+	dhp = mat_compute_ptr_const(dh);
+	pp = mat_compute_ptr_const(c->pre_act);
+	if (dp && dhp && pp && gpu_swiglu_bwd(dp, dhp, pp, T, F) == 0)
+		mat_mark_written(dpre, dp);
+	else {
+		if (mat_ensure_host(dh) != 0
+		    || mat_pull_host((mat *)c->pre_act) != 0
+		    || mat_ensure_host(dpre) != 0 || !dh->data
+		    || !c->pre_act->data || !dpre->data)
+			return -1;
+		for (t = 0; t < T; t++) {
+			const ann_real *pr = c->pre_act->data
+			    + (size_t)t * 2 * F;
+			const ann_real *dr = dh->data + (size_t)t * F;
+			ann_real *o = dpre->data + (size_t)t * 2 * F;
+
+			for (j = 0; j < F; j++) {
+				double g = pr[j];
+				double u = pr[F + j];
+				double s = ffn_sigmoid(g);
+
+				o[j] = (ann_real)(dr[j] * u * s
+				    * (1.0 + g * (1.0 - s)));
+				o[F + j] = (ann_real)(dr[j] * g * s);
+			}
+		}
+		mat_host_dirty(dpre);
+	}
+	if (mat_outer_add(f->dw1, c->x_in, dpre) != 0)
+		return -1;
+	dp = mat_compute_ptr(dpre);
+	if (!dp || gpu_mat_col_sum_add(f->db1->data, dp, T, 2 * F) != 0) {
+		if (mat_ensure_host(dpre) != 0 || !dpre->data)
+			return -1;
+		for (t = 0; t < T; t++) {
+			for (j = 0; j < 2 * F; j++)
+				f->db1->data[j] += dpre->data[
+				    (size_t)t * 2 * F + j];
+		}
+	}
+	return mat_mul_wt(dx, dpre, f->w1);
 }
 
 void ffn_cache_free(ffn_cache **c)
@@ -177,6 +340,10 @@ int ffn_forward_cache_res(mat *out, const mat *x, ffn *f, ffn_cache *c,
 		mat_try_pin(c->pre_act);
 	mat_try_pin(c->hidden);
 	mat_try_pin(out);
+	if (f->swiglu) {
+		if (ffn_swiglu_forward(x, f, c) != 0)
+			return -1;
+	} else
 	/*
 	** Fast path: Lt RELU_BIAS into hidden (one GEMM). ReLU mask for bwd is
 	** hidden itself (hidden>0 ⟺ pre>0). Skip when --fp8 so W1 hits E4M3.
@@ -308,6 +475,8 @@ int ffn_backward(mat *dx, const mat *dout, ffn *f, const ffn_cache *c)
 	/* dh = dout * W2^T then ReLU mask (GEMM may use GPU). */
 	if (mat_mul_wt(dh, dout, f->w2) != 0)
 		return -1;
+	if (f->swiglu)
+		return ffn_swiglu_backward(dx, dh, f, c);
 	/*
 	** BF16 mode: ReLU mask, BF16 twin of dh for the W1 GEMMs and db1 in
 	** one kernel (the FP32 dh stays unmasked, no GEMM reads it then).
