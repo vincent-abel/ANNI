@@ -26,6 +26,16 @@ typedef struct	lm_adam_seg {
 	vec	*dwv;
 	int	off;
 	int	n;
+	/*
+	** run1b: element offset of this run in the device flats. Equal to
+	** off unless Muon is on, which moves the Muon matrices after every
+	** AdamW run so d_v only covers [0, n_adam).
+	*/
+	int	doff;
+	int	rows;	/* matrix shape (vecs: 1 x n) */
+	int	cols;
+	int	block_mat;	/* wq, wk, wv, wo, w1, w2: Muon candidates */
+	int	muon;	/* updated by Muon (block_mat and opt->muon) */
 } lm_adam_seg;
 
 typedef struct	lm_adam {
@@ -51,7 +61,48 @@ typedef struct	lm_adam {
 	double	weight_decay;	/* E2 AdamW-style; 0 = off */
 	double	grad_clip;	/* E2 global L2 clip; 0 = off */
 	double	last_grad_norm;	/* device path: L2 norm before clipping */
+	/* run1b (R1B5/R1B6), both off by default: legacy steps unchanged. */
+	int	bf16_master;	/* weights stochastically rounded to BF16 */
+	int	muon;	/* Muon on the block matrices, AdamW elsewhere */
+	double	muon_mu;	/* Muon momentum (0.95) */
+	unsigned	sr_seed;	/* stochastic rounding hash seed */
+	int	n_adam;	/* device flat [0, n_adam) is AdamW (d_v size) */
+	void	*d_muon_ws;	/* Newton-Schulz workspace (device) */
+	int	muon_max_rc;	/* workspace bounds: largest matrix */
+	int	muon_max_s;	/* and its largest smaller side */
+	size_t	dev_bytes;	/* device bytes held by the flats + workspace */
 } lm_adam;
+
+/*
+** run1b optimizer options (worker 07 guards its flags on LM_ADAM_HAS_R1B).
+** Set them after lm_adam_create (or lm_load_checkpoint) and before the
+** first step; a change after a GPU step syncs m/v to host and rebuilds the
+** device flats.
+**
+** BF16 master: every updated weight is rounded to BF16 with stochastic
+** rounding (r1b_bf16_sr, hash of sr_seed, step and flat index). The update
+** itself is computed in FP32; gradients stay FP32. The device keeps an FP32
+** mirror holding the same BF16 values for FP32 consumers of w->d_data.
+**
+** Muon: the block matrices (wq, wk, wv, wo, w1, w2) use Muon with an FP32
+** momentum M = mu M + g, Nesterov U = g + mu M, O = NewtonSchulz5(U/|U|_F),
+** W -= lr (0.2 sqrt(max(rows, cols)) O + wd W). The table, head, biases and
+** norm vectors keep AdamW. M lives in the slot's m (v stays 0), so
+** checkpoints keep their format.
+*/
+#define LM_ADAM_HAS_R1B	1
+void	lm_adam_set_bf16_master(lm_adam *opt, int on);
+void	lm_adam_set_muon(lm_adam *opt, int on);
+/* Device bytes of the optimizer flats (0 before the first GPU step). */
+size_t	lm_adam_device_bytes(const lm_adam *opt);
+/*
+** CPU reference of the Muon orthogonalization: out = NewtonSchulz5(x /
+** |x|_F) for a rows x cols row-major x, transposed internally when
+** rows > cols, with BF16 rounding of every GEMM input as on the GPU.
+** -1 on allocation failure.
+*/
+int	lm_muon_newton_schulz(const ann_real *x, ann_real *out, int rows,
+	    int cols);
 
 lm_adam	*lm_adam_create(lm *model);
 /* Total learnable scalars (embed + blocks + head), matching Adam slot count. */

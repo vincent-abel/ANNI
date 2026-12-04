@@ -8,8 +8,8 @@
 #include "gradutil.h"
 #include "lm_adam.h"
 
-static void add_seg(lm_adam *opt, mat *w, mat *dw, vec *wv, vec *dwv,
-	int off, int n)
+static lm_adam_seg *add_seg(lm_adam *opt, mat *w, mat *dw, vec *wv,
+	vec *dwv, int off, int n)
 {
 	lm_adam_seg *s;
 
@@ -20,17 +20,27 @@ static void add_seg(lm_adam *opt, mat *w, mat *dw, vec *wv, vec *dwv,
 	s->dwv = dwv;
 	s->off = off;
 	s->n = n;
+	s->doff = off;
+	s->rows = 1;
+	s->cols = n;
+	s->block_mat = 0;
+	s->muon = 0;
+	return s;
 }
 
-static void add_mat(lm_adam *opt, int *i, mat *w, mat *dw)
+static void add_mat(lm_adam *opt, int *i, mat *w, mat *dw, int block_mat)
 {
+	lm_adam_seg *s;
 	int k;
 	int n;
 
 	if (!w || !dw || !w->data || !dw->data)
 		return;
 	n = w->rows * w->cols;
-	add_seg(opt, w, dw, NULL, NULL, *i, n);
+	s = add_seg(opt, w, dw, NULL, NULL, *i, n);
+	s->rows = w->rows;
+	s->cols = w->cols;
+	s->block_mat = block_mat;
 	for (k = 0; k < n; k++) {
 		opt->slots[*i].param = &w->data[k];
 		opt->slots[*i].grad = &dw->data[k];
@@ -122,21 +132,30 @@ lm_adam *lm_adam_create(lm *model)
 	opt->weight_decay = 0.0;
 	opt->grad_clip = 0.0;
 	opt->last_grad_norm = 0.0;
+	opt->bf16_master = 0;
+	opt->muon = 0;
+	opt->muon_mu = 0.95;
+	opt->sr_seed = 0x5EEDB16Fu;
+	opt->d_muon_ws = NULL;
+	opt->muon_max_rc = opt->muon_max_s = 0;
+	opt->dev_bytes = 0;
 	i = 0;
-	add_mat(opt, &i, model->w_head, model->dw_head);
+	/* The head / tied table is not a block matrix: it keeps AdamW. */
+	add_mat(opt, &i, model->w_head, model->dw_head, 0);
 	add_vec(opt, &i, model->b_head, model->db_head);
 	/* The embedding table is updated like every other matrix. */
 	if (!model->embed->tied)
-		add_mat(opt, &i, model->embed->table, model->embed->dtable); /* R2 */
+		add_mat(opt, &i, model->embed->table, model->embed->dtable,
+		    0); /* R2 */
 	for (n = 0; n < model->tr->n_blocks; n++) {
 		b = &model->tr->blocks[n];
-		add_mat(opt, &i, b->attn->wq, b->attn->dwq);
-		add_mat(opt, &i, b->attn->wk, b->attn->dwk);
-		add_mat(opt, &i, b->attn->wv, b->attn->dwv);
-		add_mat(opt, &i, b->attn->wo, b->attn->dwo);
-		add_mat(opt, &i, b->ffn->w1, b->ffn->dw1);
+		add_mat(opt, &i, b->attn->wq, b->attn->dwq, 1);
+		add_mat(opt, &i, b->attn->wk, b->attn->dwk, 1);
+		add_mat(opt, &i, b->attn->wv, b->attn->dwv, 1);
+		add_mat(opt, &i, b->attn->wo, b->attn->dwo, 1);
+		add_mat(opt, &i, b->ffn->w1, b->ffn->dw1, 1);
 		add_vec(opt, &i, b->ffn->b1, b->ffn->db1);
-		add_mat(opt, &i, b->ffn->w2, b->ffn->dw2);
+		add_mat(opt, &i, b->ffn->w2, b->ffn->dw2, 1);
 		add_vec(opt, &i, b->ffn->b2, b->ffn->db2);
 		add_vec(opt, &i, b->ln1->gamma, b->ln1->dgamma);
 		add_vec(opt, &i, b->ln1->beta, b->ln1->dbeta);
@@ -148,7 +167,79 @@ lm_adam *lm_adam_create(lm *model)
 		add_vec(opt, &i, model->ln_f->beta, model->ln_f->dbeta);
 	}
 	opt->n = i;
+	opt->n_adam = i;
 	return opt;
+}
+
+/*
+** Device flat layout. Without Muon every run sits at its slot offset (the
+** legacy layout, bit for bit). With Muon the AdamW runs come first, packed,
+** and the Muon matrices after them: d_v then only covers [0, n_adam).
+*/
+static void layout_segs(lm_adam *opt)
+{
+	int i;
+	int d = 0;
+
+	opt->muon_max_rc = opt->muon_max_s = 0;
+	for (i = 0; i < opt->n_segs; i++) {
+		lm_adam_seg *s = &opt->segs[i];
+
+		s->muon = opt->muon && s->block_mat;
+		if (!s->muon) {
+			s->doff = d;
+			d += s->n;
+		}
+	}
+	opt->n_adam = d;
+	for (i = 0; i < opt->n_segs; i++) {
+		lm_adam_seg *s = &opt->segs[i];
+		int sm;
+
+		if (!s->muon)
+			continue;
+		s->doff = d;
+		d += s->n;
+		sm = s->rows < s->cols ? s->rows : s->cols;
+		if (s->n > opt->muon_max_rc)
+			opt->muon_max_rc = s->n;
+		if (sm > opt->muon_max_s)
+			opt->muon_max_s = sm;
+	}
+}
+
+/* Slot m/v (checkpoint order) into the host staging (device order). */
+static void slots_to_flat(lm_adam *opt)
+{
+	int i;
+	int k;
+
+	for (i = 0; i < opt->n_segs; i++) {
+		const lm_adam_seg *s = &opt->segs[i];
+
+		for (k = 0; k < s->n; k++) {
+			opt->h_m[s->doff + k] = opt->slots[s->off + k].m;
+			if (s->doff + k < opt->n_adam)
+				opt->h_v[s->doff + k] = opt->slots[s->off + k].v;
+		}
+	}
+}
+
+/* Host staging (device order) back into the slots; Muon runs keep v = 0. */
+static void flat_to_slots(lm_adam *opt)
+{
+	int i;
+	int k;
+
+	for (i = 0; i < opt->n_segs; i++) {
+		const lm_adam_seg *s = &opt->segs[i];
+
+		for (k = 0; k < s->n; k++) {
+			opt->slots[s->off + k].m = opt->h_m[s->doff + k];
+			opt->slots[s->off + k].v = s->muon ? 0.0f
+			    : opt->h_v[s->doff + k];
+		}
+	}
 }
 
 /*
@@ -164,13 +255,13 @@ static void unalias_segs(lm_adam *opt)
 		lm_adam_seg *s = &opt->segs[i];
 
 		if (s->w && s->w->d_data && opt->d_param
-		    && s->w->d_data == opt->d_param + s->off) {
+		    && s->w->d_data == opt->d_param + s->doff) {
 			(void)mat_pull_host(s->w);
 			s->w->d_data = NULL;
 			s->w->on_device = MAT_DEV_HOST;
 		}
 		if (s->dw && s->dw->d_data && opt->d_grad
-		    && s->dw->d_data == opt->d_grad + s->off) {
+		    && s->dw->d_data == opt->d_grad + s->doff) {
 			s->dw->d_data = NULL;
 			s->dw->on_device = MAT_DEV_HOST;
 		}
@@ -186,10 +277,13 @@ static void release_gpu(lm_adam *opt)
 	gpu_free(opt->d_grad);
 	gpu_free(opt->d_m);
 	gpu_free(opt->d_v);
+	gpu_free(opt->d_muon_ws);
 	free(opt->h_m);
 	free(opt->h_v);
 	opt->d_param = opt->d_grad = opt->d_m = opt->d_v = NULL;
 	opt->d_param_bf16 = NULL;
+	opt->d_muon_ws = NULL;
+	opt->dev_bytes = 0;
 	opt->h_m = opt->h_v = NULL;
 	opt->dev_mv = 0;
 	opt->params_valid = 0;
@@ -245,10 +339,16 @@ static int gpu_buffers_init(lm_adam *opt)
 			release_gpu(opt);
 			return -1;
 		}
-		for (i = 0; i < opt->n; i++) {
-			opt->h_m[i] = opt->slots[i].m;
-			opt->h_v[i] = opt->slots[i].v;
+		/* Muon: Newton-Schulz scratch, allocated once, not per step. */
+		if (opt->muon && opt->muon_max_rc > 0) {
+			opt->d_muon_ws = gpu_malloc(gpu_r1b_muon_ws_bytes(
+			    opt->muon_max_rc, opt->muon_max_s));
+			if (!opt->d_muon_ws) {
+				release_gpu(opt);
+				return -1;
+			}
 		}
+		slots_to_flat(opt);
 		/*
 		** Alias mat weight/grad twins into the flat buffers so gather /
 		** scatter become no-ops (Adam updates weights in place).
@@ -262,8 +362,8 @@ static int gpu_buffers_init(lm_adam *opt)
 			if (!s->w || !s->dw)
 				continue;
 			nb = (size_t)s->n * sizeof(ann_real);
-			dp = opt->d_param + s->off;
-			dg = opt->d_grad + s->off;
+			dp = opt->d_param + s->doff;
+			dg = opt->d_grad + s->doff;
 			if (s->w->d_data && s->w->on_device != MAT_DEV_HOST) {
 				if (gpu_memcpy_d2d(dp, s->w->d_data, nb) != 0)
 					return -1;
@@ -306,18 +406,25 @@ static int gpu_buffers_init(lm_adam *opt)
 	nbytes = (size_t)opt->n * sizeof(ann_real);
 	/* S13: re-alloc m/v each step when offloaded between steps. */
 	if (!opt->d_m) {
+		/* v only for the AdamW runs: all of them without Muon. */
+		size_t vbytes = (size_t)opt->n_adam * sizeof(ann_real);
+
 		opt->d_m = gpu_malloc(nbytes);
-		opt->d_v = gpu_malloc(nbytes);
+		opt->d_v = gpu_malloc(vbytes);
 		if (!opt->d_m || !opt->d_v) {
 			release_gpu(opt);
 			return -1;
 		}
 		if (gpu_memcpy_h2d(opt->d_m, opt->h_m, nbytes) != 0
-		    || gpu_memcpy_h2d(opt->d_v, opt->h_v, nbytes) != 0) {
+		    || gpu_memcpy_h2d(opt->d_v, opt->h_v, vbytes) != 0) {
 			release_gpu(opt);
 			return -1;
 		}
 	}
+	/* param + BF16 twin + grad + m, v of the AdamW runs, NS workspace. */
+	opt->dev_bytes = (size_t)opt->n * (4u + 2u + 4u + 4u)
+	    + (size_t)opt->n_adam * 4u + (opt->d_muon_ws
+	    ? gpu_r1b_muon_ws_bytes(opt->muon_max_rc, opt->muon_max_s) : 0);
 	if (opt->offload_mv || g_adam_offload)
 		opt->offload_mv = 1;
 	return 0;
@@ -327,19 +434,16 @@ static int gpu_buffers_init(lm_adam *opt)
 static void adam_offload_mv(lm_adam *opt)
 {
 	size_t nbytes;
-	int i;
 
 	if (!opt || !opt->offload_mv || !opt->d_m || !opt->d_v || !opt->h_m
 	    || !opt->h_v)
 		return;
 	nbytes = (size_t)opt->n * sizeof(ann_real);
 	if (gpu_memcpy_d2h(opt->h_m, opt->d_m, nbytes) != 0
-	    || gpu_memcpy_d2h(opt->h_v, opt->d_v, nbytes) != 0)
+	    || gpu_memcpy_d2h(opt->h_v, opt->d_v, (size_t)opt->n_adam
+	    * sizeof(ann_real)) != 0)
 		return;
-	for (i = 0; i < opt->n; i++) {
-		opt->slots[i].m = opt->h_m[i];
-		opt->slots[i].v = opt->h_v[i];
-	}
+	flat_to_slots(opt);
 	gpu_free(opt->d_m);
 	gpu_free(opt->d_v);
 	opt->d_m = opt->d_v = NULL;
@@ -361,12 +465,10 @@ void lm_adam_sync_host(lm_adam *opt)
 		return;
 	nbytes = (size_t)opt->n * sizeof(ann_real);
 	if (gpu_memcpy_d2h(opt->h_m, opt->d_m, nbytes) != 0
-	    || gpu_memcpy_d2h(opt->h_v, opt->d_v, nbytes) != 0)
+	    || gpu_memcpy_d2h(opt->h_v, opt->d_v, (size_t)opt->n_adam
+	    * sizeof(ann_real)) != 0)
 		return;
-	for (i = 0; i < opt->n; i++) {
-		opt->slots[i].m = opt->h_m[i];
-		opt->slots[i].v = opt->h_v[i];
-	}
+	flat_to_slots(opt);
 	opt->dev_mv = 0;
 }
 
@@ -380,8 +482,8 @@ static int seg_gather(lm_adam *opt, const lm_adam_seg *s)
 	mat *dw;
 
 	nb = (size_t)s->n * sizeof(ann_real);
-	dp = opt->d_param + s->off;
-	dg = opt->d_grad + s->off;
+	dp = opt->d_param + s->doff;
+	dg = opt->d_grad + s->doff;
 	if (s->wv) {
 		/* Bias / LN vecs are host-resident (tiny): plain H2D. */
 		if (gpu_memcpy_h2d(dp, s->wv->data, nb) != 0
@@ -416,7 +518,7 @@ static int seg_scatter(lm_adam *opt, const lm_adam_seg *s)
 	mat *w;
 
 	nb = (size_t)s->n * sizeof(ann_real);
-	dp = opt->d_param + s->off;
+	dp = opt->d_param + s->doff;
 	if (s->wv) {
 		/* One stream sync after every vec, not one sync per vec. */
 		if (gpu_host_pin(s->wv->data, nb) != 0
@@ -502,10 +604,28 @@ static int adam_step_gpu(lm_adam *opt, double lr, double grad_scale)
 			grad_scale *= opt->grad_clip / norm;
 	}
 	gpu_adam_set_weight_decay(opt->weight_decay);
-	if (gpu_adam_step_dev_bf16(opt->d_param, opt->d_param_bf16,
-	    opt->d_grad, opt->d_m, opt->d_v, opt->n, lr, opt->beta1, opt->beta2,
-	    opt->eps, opt->t, grad_scale) != 0)
+	/* AdamW over [0, n_adam): the whole flat unless Muon is on. */
+	if (opt->bf16_master) {
+		if (gpu_r1b_adam_step_sr(opt->d_param, opt->d_param_bf16,
+		    opt->d_grad, opt->d_m, opt->d_v, opt->n_adam, lr,
+		    opt->beta1, opt->beta2, opt->eps, opt->t, grad_scale,
+		    opt->sr_seed, 0) != 0)
+			goto fail;
+	} else if (gpu_adam_step_dev_bf16(opt->d_param, opt->d_param_bf16,
+	    opt->d_grad, opt->d_m, opt->d_v, opt->n_adam, lr, opt->beta1,
+	    opt->beta2, opt->eps, opt->t, grad_scale) != 0)
 		goto fail;
+	for (i = 0; opt->muon && i < opt->n_segs; i++) {
+		const lm_adam_seg *s = &opt->segs[i];
+
+		if (s->muon && gpu_r1b_muon_step(opt->d_param + s->doff,
+		    (char *)opt->d_param_bf16 + (size_t)s->doff * 2u,
+		    opt->d_grad + s->doff, opt->d_m + s->doff, s->rows,
+		    s->cols, lr, opt->muon_mu, grad_scale, opt->bf16_master,
+		    opt->sr_seed, opt->t, s->doff, opt->d_muon_ws,
+		    opt->muon_max_rc, opt->muon_max_s) != 0)
+			goto fail;
+	}
 	opt->dev_mv = 1;
 	for (i = 0; i < opt->n_segs; i++)
 		if (seg_scatter(opt, &opt->segs[i]) != 0)
@@ -527,6 +647,174 @@ fail:
 	return -1;
 }
 
+int lm_muon_newton_schulz(const ann_real *x, ann_real *out, int rows,
+	int cols)
+{
+	int s = rows < cols ? rows : cols;
+	int l = rows < cols ? cols : rows;
+	int tr = rows > cols;
+	int n = rows * cols;
+	float *xf;
+	float *xb;
+	float *af;
+	float *ab;
+	double ss = 0.0;
+	float scale;
+	int it;
+	int i;
+	int j;
+	int k;
+
+	if (!x || !out || rows <= 0 || cols <= 0)
+		return -1;
+	xf = malloc((size_t)n * sizeof(float));
+	xb = malloc((size_t)n * sizeof(float));
+	af = malloc((size_t)s * (size_t)s * sizeof(float));
+	ab = malloc((size_t)s * (size_t)s * sizeof(float));
+	if (!xf || !xb || !af || !ab) {
+		free(xf);
+		free(xb);
+		free(af);
+		free(ab);
+		return -1;
+	}
+	/* X = x / (|x|_F + eps), s x l (the transpose when rows > cols). */
+	for (k = 0; k < n; k++)
+		ss += (double)x[k] * (double)x[k];
+	scale = 1.0f / ((float)sqrt(ss) + R1B_NS_EPS);
+	for (k = 0; k < n; k++)
+		xf[tr ? (k % cols) * rows + k / cols : k] = x[k] * scale;
+	for (k = 0; k < n; k++)
+		xb[k] = r1b_bf16_rne(xf[k]);
+	/*
+	** The GPU's steps with the GPU's roundings: BF16 GEMM inputs, FP32
+	** accumulation (double here), FP32 a X and b A terms.
+	*/
+	for (it = 0; it < R1B_NS_STEPS; it++) {
+		for (i = 0; i < s; i++)
+			for (j = 0; j < s; j++) {
+				double acc = 0.0;
+
+				for (k = 0; k < l; k++)
+					acc += (double)xb[i * l + k]
+					    * (double)xb[j * l + k];
+				af[i * s + j] = (float)acc;
+			}
+		for (k = 0; k < s * s; k++)
+			ab[k] = r1b_bf16_rne(af[k]);
+		for (i = 0; i < s; i++)
+			for (j = 0; j < s; j++) {
+				double acc = 0.0;
+
+				for (k = 0; k < s; k++)
+					acc += (double)ab[i * s + k]
+					    * (double)ab[k * s + j];
+				af[i * s + j] = R1B_NS_C * (float)acc
+				    + R1B_NS_B * af[i * s + j];
+			}
+		for (k = 0; k < s * s; k++)
+			ab[k] = r1b_bf16_rne(af[k]);
+		/* X = a X + B X: row i of X reads only old xb, so in place. */
+		for (i = 0; i < s; i++)
+			for (j = 0; j < l; j++) {
+				double acc = 0.0;
+
+				for (k = 0; k < s; k++)
+					acc += (double)ab[i * s + k]
+					    * (double)xb[k * l + j];
+				xf[i * l + j] = R1B_NS_A * xf[i * l + j]
+				    + (float)acc;
+			}
+		for (k = 0; k < n; k++)
+			xb[k] = r1b_bf16_rne(xf[k]);
+	}
+	for (k = 0; k < n; k++)
+		out[k] = xf[tr ? (k % cols) * rows + k / cols : k];
+	free(xf);
+	free(xb);
+	free(af);
+	free(ab);
+	return 0;
+}
+
+/*
+** Host Muon on one block matrix (reference for the GPU step, same order
+** and FP32 math): M = mu M + g, U = g + mu M, O = NS5(U), then
+** W = W - lr 0.2 sqrt(max) O - lr wd W, stochastically rounded with BF16
+** master weights.
+*/
+static void muon_seg_host(lm_adam *opt, const lm_adam_seg *s, double lr,
+	double grad_scale)
+{
+	float *u;
+	float *o;
+	float mu = (float)opt->muon_mu;
+	float gs = (float)grad_scale;
+	float lrs;
+	float lrwd;
+	int k;
+
+	u = malloc((size_t)s->n * sizeof(float));
+	o = malloc((size_t)s->n * sizeof(float));
+	for (k = 0; u && o && k < s->n; k++) {
+		lm_adam_slot *sl = &opt->slots[s->off + k];
+		float gg = *sl->grad * gs;
+		float mm = mu * sl->m + gg;
+
+		sl->m = mm;
+		u[k] = gg + mu * mm;
+	}
+	if (!u || !o || lm_muon_newton_schulz(u, o, s->rows, s->cols) != 0) {
+		fprintf(stderr, "[muon] out of host memory: step %d skips a "
+		    "%d x %d matrix\n", opt->t, s->rows, s->cols);
+		free(u);
+		free(o);
+		return;
+	}
+	lrs = (float)(lr * 0.2 * sqrt((double)(s->rows > s->cols ? s->rows
+	    : s->cols)));
+	lrwd = (float)lr * (opt->weight_decay > 0.0
+	    ? (float)opt->weight_decay : 0.0f);
+	for (k = 0; k < s->n; k++) {
+		lm_adam_slot *sl = &opt->slots[s->off + k];
+		float p = *sl->param;
+
+		p = p - lrs * o[k] - lrwd * p;
+		if (opt->bf16_master)
+			p = r1b_bf16_sr(p, r1b_sr_hash(opt->sr_seed,
+			    (unsigned)opt->t, (unsigned)(s->doff + k)));
+		*sl->param = p;
+		*sl->grad = 0.0f;
+		sl->v = 0.0f;
+	}
+	free(u);
+	free(o);
+}
+
+void lm_adam_set_bf16_master(lm_adam *opt, int on)
+{
+	if (opt)
+		opt->bf16_master = on ? 1 : 0;	/* same layout: no rebuild */
+}
+
+void lm_adam_set_muon(lm_adam *opt, int on)
+{
+	if (!opt || (on ? 1 : 0) == opt->muon)
+		return;
+	/* The device layout changes: m/v back to the slots, flats rebuilt. */
+	if (opt->d_param) {
+		lm_adam_sync_host(opt);
+		release_gpu(opt);
+	}
+	opt->muon = on ? 1 : 0;
+	layout_segs(opt);
+}
+
+size_t lm_adam_device_bytes(const lm_adam *opt)
+{
+	return opt ? opt->dev_bytes : 0;
+}
+
 void lm_adam_step(lm_adam *opt, double lr)
 {
 	lm_adam_step_scaled(opt, lr, 1.0);
@@ -535,6 +823,7 @@ void lm_adam_step(lm_adam *opt, double lr)
 void lm_adam_step_scaled(lm_adam *opt, double lr, double grad_scale)
 {
 	int i;
+	int k;
 	double g;
 	double mhat;
 	double vhat;
@@ -597,17 +886,31 @@ void lm_adam_step_scaled(lm_adam *opt, double lr, double grad_scale)
 			grad_scale *= s;
 		}
 	}
-	for (i = 0; i < opt->n; i++) {
-		g = *opt->slots[i].grad * grad_scale;
-		opt->slots[i].m = opt->beta1 * opt->slots[i].m + (1.0 - opt->beta1) * g;
-		opt->slots[i].v = opt->beta2 * opt->slots[i].v + (1.0 - opt->beta2) * g * g;
-		mhat = opt->slots[i].m / bc1;
-		vhat = opt->slots[i].v / bc2;
-		*opt->slots[i].param -= lr * mhat / (sqrt(vhat) + opt->eps);
-		if (opt->weight_decay > 0.0)
-			*opt->slots[i].param -= lr * opt->weight_decay
-			    * *opt->slots[i].param;
-		*opt->slots[i].grad = 0.0f;
+	/* Segment by segment: the segments cover the slots in order. */
+	for (k = 0; k < opt->n_segs; k++) {
+		const lm_adam_seg *s = &opt->segs[k];
+
+		if (s->muon) {
+			muon_seg_host(opt, s, lr, grad_scale);
+			continue;
+		}
+		for (i = s->off; i < s->off + s->n; i++) {
+			g = *opt->slots[i].grad * grad_scale;
+			opt->slots[i].m = opt->beta1 * opt->slots[i].m + (1.0 - opt->beta1) * g;
+			opt->slots[i].v = opt->beta2 * opt->slots[i].v + (1.0 - opt->beta2) * g * g;
+			mhat = opt->slots[i].m / bc1;
+			vhat = opt->slots[i].v / bc2;
+			*opt->slots[i].param -= lr * mhat / (sqrt(vhat) + opt->eps);
+			if (opt->weight_decay > 0.0)
+				*opt->slots[i].param -= lr * opt->weight_decay
+				    * *opt->slots[i].param;
+			if (opt->bf16_master)
+				*opt->slots[i].param = r1b_bf16_sr(
+				    *opt->slots[i].param, r1b_sr_hash(
+				    opt->sr_seed, (unsigned)opt->t,
+				    (unsigned)(s->doff + i - s->off)));
+			*opt->slots[i].grad = 0.0f;
+		}
 	}
 	/* Host wrote weights and zeroed grads: device twins are stale. */
 	for (i = 0; i < opt->n_segs; i++) {
