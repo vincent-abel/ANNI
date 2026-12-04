@@ -36,8 +36,12 @@ __global__ static void r1b_adam_sr_kernel(ann_real *param,
 	m[i] = mm;
 	v[i] = vv;
 	param[i] = p;
-	/* p holds a BF16 value: its top half is the BF16 twin, exactly. */
-	param_bf16[i] = (unsigned short)(__float_as_uint(p) >> 16);
+	/*
+	** p holds a BF16 value: its top half is the BF16 twin, exactly. A NaN
+	** whose payload is only in the low half would truncate to Inf.
+	*/
+	param_bf16[i] = isnan(p) ? (unsigned short)0x7FC0
+	    : (unsigned short)(__float_as_uint(p) >> 16);
 	grad[i] = g;
 }
 

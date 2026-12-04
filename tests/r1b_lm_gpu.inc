@@ -45,6 +45,8 @@ static void r1b_gpu_pass(int prec, int graphs, r1b_run *out)
 		assert(lm_graph_step(r.m, r.c, r.dh, ids, B, T, &out->ce[a])
 		    == 0);
 		out->z[a] = lm_z_loss_last();
+		/* -1 = no z-loss CE ran: the comparison below would be empty. */
+		assert(out->z[a] > 0.0);
 	}
 	gpu_device_sync();
 	assert(mat_pull_host(r.m->dw_head) == 0);
@@ -63,8 +65,11 @@ static void r1b_gpu_pass(int prec, int graphs, r1b_run *out)
 		assert(out->g[i]);
 		memcpy(out->g[i], src[i], (size_t)out->n[i] * sizeof(float));
 	}
-	if (graphs)
+	if (graphs) {
 		printf("  r1b lm: graph replays %ld\n", lm_graph_replays());
+		/* A failed capture falls back to plain runs: catch it here. */
+		assert(lm_graph_replays() == R1B_MB - 1);
+	}
 	lm_graph_enable(0);
 	lm_set_z_loss(0.0);
 	rig_close(&r);

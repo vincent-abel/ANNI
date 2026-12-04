@@ -194,7 +194,6 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 {
 	lm *model;
 	lm_adam *opt;
-	lm *probe;
 	text_dataset *ds;
 	const char *data;
 	const char *out;
@@ -450,10 +449,16 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 	** Existing --out that looks like a model: offer resume unless --force.
 	** Non-TTY must pass --resume or --force (no hang).
 	*/
+	/*
+	** Only the header is read: loading the file as a model would make its
+	** shape and block recipe current (and freeze them) for the new model.
+	*/
 	if (!resume && access(out, R_OK) == 0) {
-		probe = lm_load_any(out);
-		if (probe) {
-			lm_free(&probe);
+		lm_info pk;
+
+		if (lm_info_peek(out, &pk) == 0
+		    && pk.magic_kind != LM_INFO_MAGIC_NONE
+		    && pk.magic_kind != LM_INFO_MAGIC_OTHER) {
 			if (force) {
 				train_dbg(debug,
 				    "--force: overwriting existing --out");
@@ -574,6 +579,39 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 	if (opt && arg_value(argc, argv, "--adam-beta2", NULL))
 		opt->beta2 = atof(arg_value(argc, argv, "--adam-beta2", "0.999"));
 #ifdef LM_ADAM_HAS_R1B
+	/*
+	** The checkpoint does not say which optimizer wrote it: Muon keeps its
+	** momentum in m and leaves v at 0 on the block matrices. Resuming such
+	** a state with AdamW would divide by sqrt(0) + eps on the first step.
+	*/
+	if (opt && resume && opt->t > 0 && !muon) {
+		int si;
+
+		for (si = 0; si < opt->n_segs; si++) {
+			const lm_adam_seg *sg = &opt->segs[si];
+			int e;
+			int mz = 1;
+			int vz = 1;
+
+			if (!sg->block_mat)
+				continue;
+			for (e = 0; e < sg->n; e++) {
+				if (opt->slots[sg->off + e].m != 0)
+					mz = 0;
+				if (opt->slots[sg->off + e].v != 0)
+					vz = 0;
+			}
+			if (!mz && vz) {
+				fprintf(stderr, "lm train: %s holds Muon state "
+				    "(v = 0 on the block matrices); pass --muon "
+				    "to resume it\n", resume);
+				lm_free(&model);
+				lm_adam_free(&opt);
+				return 1;
+			}
+			break;
+		}
+	}
 	if (opt && muon)
 		lm_adam_set_muon(opt, 1);
 	if (opt && bf16_master)

@@ -1518,7 +1518,8 @@ static size_t g_half_A_cap;
 static size_t g_half_B_cap;
 
 /* Persistent FP16/BF16 twins for weight mats (stable across gemms in a step). */
-#define HALF_WT_SLOTS	128
+/* One per weight mat: 6 per block (30 blocks: 180) plus the head. */
+#define HALF_WT_SLOTS	384
 typedef struct {
 	const ann_real	*fp32;
 	void		*half;
@@ -1545,7 +1546,7 @@ extern "C" void gpu_adam_set_bf16_flat(void *bf16, const ann_real *fp32, int n)
 ** FFN hidden→W2). Two slots so LN and FFN hidden do not clobber each other
 ** inside one block. Not a full per-layer residency (that doubles act VRAM).
 */
-#define ACT_BF16_SLOTS	64	/* ln1, ln2, hidden, concat of every layer */
+#define ACT_BF16_SLOTS	256	/* ln1, ln2, hidden, concat of every layer (4 x 30 blocks) */
 typedef struct {
 	const ann_real	*fp32;
 	void		*half;
@@ -3130,7 +3131,8 @@ static int launch_done(void)
 }
 
 /* Deferred bias col-sums: accumulate on device, flush to host at sync. */
-#define COLSUM_ACC_SLOTS	96
+/* 4-6 per block (30 blocks: up to 183) plus the final norm and head. */
+#define COLSUM_ACC_SLOTS	256
 typedef struct {
 	ann_real	*host;
 	ann_real	*dev;
@@ -3884,7 +3886,7 @@ static int ew_is_dev(const void *p)
 
 /* Small host vectors (bias/LN) reused across launches until g_wt_epoch bumps. */
 /* 128: 12 layers x (LN1, LN2 gamma/beta + FFN b1/b2) + head is about 75. */
-#define BIAS_CACHE_SLOTS	128
+#define BIAS_CACHE_SLOTS	256
 typedef struct {
 	const void	*host;
 	void		*dev;
@@ -6471,7 +6473,7 @@ __global__ static void qkv_wt_pack_kernel(__nv_bfloat16 *dst, const __nv_bfloat1
 }
 
 /* One packed [Wq|Wk|Wv] per layer (keyed on its Wq twin), rebuilt when the weight epoch moves. */
-#define QKV_WT_SLOTS	16
+#define QKV_WT_SLOTS	64
 typedef struct {
 	const void	*key;
 	void		*buf;

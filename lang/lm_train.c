@@ -232,6 +232,9 @@ double lm_train_tokens_lr(double base_lr, long tokens)
 	warm = (double)g_warmup_steps * (double)g_step_tokens;
 	if (warm > 0.0 && (double)tokens < warm)
 		lr = base_lr * ((double)tokens + (double)g_step_tokens) / warm;
+	/* A window count that is not a multiple of the step can overshoot. */
+	if (lr > base_lr)
+		lr = base_lr;
 	if (g_token_budget <= 0 || g_decay_frac <= 0.0)
 		return lr;
 	start = (double)g_token_budget * (1.0 - g_decay_frac);
@@ -1267,12 +1270,17 @@ double lm_eval_bytes_per_token(const lm *model, const text_dataset *ds, int k)
 		if (text_dataset_window(ds, lm_eval_window(i, k, nw), ids, &n)
 		    != 0)
 			break;
-		/* Byte or BPE vocabulary: the decoder returns the bytes. */
-		w = lm_decode(model, ids, n, out, cap);
+		/*
+		** Byte or BPE vocabulary: the decoder returns the bytes. Only the
+		** n - 1 predicted tokens count, as in the NLL they are compared with.
+		*/
+		if (n < 2)
+			continue;
+		w = lm_decode(model, ids + 1, n - 1, out, cap);
 		if (w < 0)
 			continue;
 		bytes += w;
-		tokens += n;
+		tokens += n - 1;
 	}
 	free(out);
 	return tokens > 0 ? (double)bytes / (double)tokens : 0.0;
@@ -1331,6 +1339,7 @@ int lm_eval_run(const char *model_path, const char *const *data, int n_data,
 	FILE *js;
 	int rc;
 	int i;
+	int emitted;
 
 	if (!model_path || !data || n_data <= 0)
 		return -1;
@@ -1346,8 +1355,11 @@ int lm_eval_run(const char *model_path, const char *const *data, int n_data,
 	js = NULL;
 	if (json_path) {
 		js = fopen(json_path, "a");
-		if (!js)
+		if (!js) {
 			fprintf(stderr, "lm eval: cannot write %s\n", json_path);
+			lm_free(&model);
+			return -1;
+		}
 	}
 	if (js) {
 		fputs("{\"model\": ", js);
@@ -1356,6 +1368,7 @@ int lm_eval_run(const char *model_path, const char *const *data, int n_data,
 		    "\"files\": [", window, k);
 	}
 	rc = 0;
+	emitted = 0;
 	for (i = 0; i < n_data; i++) {
 		/* Same windows as the training probe: stride = window. */
 		ds = text_dataset_load_tok(data[i], window, model->bpe);
@@ -1376,7 +1389,8 @@ int lm_eval_run(const char *model_path, const char *const *data, int n_data,
 			printf(", %.4f bits/byte", r.bpb);
 		printf(", %d windows)\n", r.windows);
 		if (js) {
-			fputs(i ? ", {\"path\": " : "{\"path\": ", js);
+			/* A file that failed above writes nothing: no stray comma. */
+			fputs(emitted++ ? ", {\"path\": " : "{\"path\": ", js);
 			json_str(js, data[i]);
 			fprintf(js, ", \"nll\": %.6f, \"se\": %.6f, \"ppl\": %.4f, "
 			    "\"bytes_per_token\": %.6f, \"bits_per_byte\": %.6f, "

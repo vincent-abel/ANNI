@@ -39,7 +39,8 @@ static int g_z_rows;
 
 int lm_arch_set(const lm_arch *a)
 {
-	if (!a || a->rope_theta <= 1.0f) {
+	/* Written so that a NaN theta (corrupt LMCA, --rope-theta nan) fails. */
+	if (!a || !(a->rope_theta > 1.0f && a->rope_theta < 1e30f)) {
 		fprintf(stderr, "lm: invalid block recipe (rope_theta must be > 1)\n");
 		return -1;
 	}

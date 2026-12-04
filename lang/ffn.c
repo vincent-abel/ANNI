@@ -186,7 +186,9 @@ static int ffn_swiglu_forward(const mat *x, ffn *f, ffn_cache *c)
 	if (!pre)
 		return -1;
 	mat_try_pin(pre);
-	bias_fused = (gpu_mat_mul_bias(pre, x, f->w1, f->b1->data) == 0);
+	/* The fused-bias GEMM is BF16 only: under FP8, mat_mul takes the W1. */
+	bias_fused = (!gpu_fp8()
+	    && gpu_mat_mul_bias(pre, x, f->w1, f->b1->data) == 0);
 	if (!bias_fused && mat_mul(pre, x, f->w1) != 0)
 		return -1;
 	pp = mat_compute_ptr(pre);

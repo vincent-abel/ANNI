@@ -460,7 +460,8 @@ int layernorm_backward(mat *dx, const mat *dy, layernorm *ln, const ln_cache *c)
 		mat_mark_device(dx);
 		return 0;
 	}
-	if (mat_ensure_host((mat *)dy) != 0)
+	/* dx may be a device-only mat (lm.c's final-norm gradient). */
+	if (mat_ensure_host((mat *)dy) != 0 || mat_ensure_host(dx) != 0)
 		return -1;
 	(void)mat_ensure_host(c->x_hat);
 	mat_host_dirty(dx);
