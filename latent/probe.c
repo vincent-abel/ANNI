@@ -151,11 +151,15 @@ static int load_source(source *s, const char *spec)
 static void write_states(FILE *fp, const mat *m, long layer, long n_points,
 	long point, int rows)
 {
-	static uint16_t half[LM_D_MODEL];
+	static uint16_t *half;	/* one row; the shape is fixed per process */
 	long off = (layer * n_points + point) * LM_D_MODEL * 2 + 128;
 	int r;
 	int d;
 
+	if (!half)
+		half = malloc((size_t)LM_D_MODEL * sizeof(*half));
+	if (!half)
+		return;
 	fseek(fp, off, SEEK_SET);
 	for (r = 0; r < rows; r++) {
 		for (d = 0; d < LM_D_MODEL; d++)

@@ -189,6 +189,7 @@ Full code checklists live in the root [`../README.md`](../README.md): **Capable 
 - [Weight-space edits](weight-space-edits.md)
 - [Weight tying](weight-tying.md)
 - [1B run plan](run1b-plan.md)
+- [Runtime model shape](runtime-shape.md)
 - [100k BPE trainer](bpe-trainer-100k.md)
 - [Context 2048](context-2048.md)
 - [LR schedule on continue](lr-schedule-continue.md)
@@ -550,6 +551,9 @@ The trainer behind the 555M run's vocabulary: the sample is read in chunks, only
 
 ### [1B run plan](run1b-plan.md)
 About 1.0B parameters (30 blocks, D=1536, 12 heads of 128) with SwiGLU, RMSNorm, RoPE and QK-norm on the 555M run's 15.6B tokens. BF16 master weights and Muon bring it to about 12 GB; about 18 days per pass at the 555M run's rate.
+
+### [Runtime model shape](runtime-shape.md)
+D, heads, FF and blocks are runtime values: a checkpoint is loaded at the shape in its header, a new model takes `--d-model`, `--heads`, `--d-ff`, `--blocks`. One binary loads every model; the first model of a process freezes its shape.
 
 ### [Context 2048](context-2048.md)
 Windows of up to 2048 tokens instead of 256. Nothing in the weights depends on the length; talk-170m was stretched by training a little more on long windows, while the 555M run trained at 256 throughout.

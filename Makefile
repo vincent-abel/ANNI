@@ -95,7 +95,7 @@ ann: anni
 	ln -sfn anni ann
 
 # Unit tests rebuild the library with a small LM so make test stays fast on CPU.
-TEST_LM_FLAGS=-DLM_D_MODEL=64 -DLM_N_HEADS=4 -DLM_D_FF=256 -DLM_N_BLOCKS=2
+TEST_LM_FLAGS=-DLM_DEFAULT_D_MODEL=64 -DLM_DEFAULT_N_HEADS=4 -DLM_DEFAULT_D_FF=256 -DLM_DEFAULT_N_BLOCKS=2
 TEST_OBJDIR=$(OBJDIR)/test
 TEST_LIB_OBJ=$(patsubst $(OBJDIR)/%,$(TEST_OBJDIR)/%,$(LIB_OBJ))
 vpath %.c net num lang cli
@@ -208,7 +208,7 @@ $(CUDA_OBJ): num/gpu_cuda.cu | $(OBJDIR)
 
 # Latent space viewer. LATENT_LM_FLAGS must match the checkpoint, sizes being
 # compile-time; these are the 555M run's. Own objects, built for this CPU.
-LATENT_LM_FLAGS ?= -DLM_D_MODEL=1536 -DLM_N_HEADS=24 -DLM_D_FF=6272 -DLM_N_BLOCKS=14
+LATENT_LM_FLAGS ?= -DLM_DEFAULT_D_MODEL=1536 -DLM_DEFAULT_N_HEADS=24 -DLM_DEFAULT_D_FF=6272 -DLM_DEFAULT_N_BLOCKS=14
 LATENT_OBJDIR=objects-latent
 LATENT_LIB_OBJ=$(patsubst $(OBJDIR)/%,$(LATENT_OBJDIR)/%,$(LIB_OBJ))
 LATENT_FLAGS=$(filter-out -ansi -pedantic,$(CFLAGS)) -O3 -ffast-math -Ilatent -march=native -D_GNU_SOURCE $(LATENT_LM_FLAGS)

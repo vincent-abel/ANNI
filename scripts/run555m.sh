@@ -36,10 +36,10 @@ build() {
 	rm -rf "$BUILD"
 	mkdir -p "$BUILD"
 	git archive HEAD | tar -x -C "$BUILD"
-	sed -i -e 's/\(define LM_D_MODEL\t\).*/\11536/' \
-	    -e 's/\(define LM_N_HEADS\t\).*/\124/' \
-	    -e 's/\(define LM_D_FF\t\).*/\16272/' \
-	    -e 's/\(define LM_N_BLOCKS\t\).*/\114/' "$BUILD/lang/lm_config.h"
+	sed -i -e 's/\(define LM_DEFAULT_D_MODEL\t\).*/\11536/' \
+	    -e 's/\(define LM_DEFAULT_N_HEADS\t\).*/\124/' \
+	    -e 's/\(define LM_DEFAULT_D_FF\t\).*/\16272/' \
+	    -e 's/\(define LM_DEFAULT_N_BLOCKS\t\).*/\114/' "$BUILD/lang/lm_config.h"
 	make -C "$BUILD" -j6 cuda CUDA_HOME="$CUDA_HOME"
 }
 

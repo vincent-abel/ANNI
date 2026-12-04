@@ -173,8 +173,13 @@ static lm *read_model(FILE *fp)
 	** Positions are fixed sinusoids, so no weight depends on the context:
 	** a model trained at a shorter context loads into a longer build.
 	*/
-	if (d_model != LM_D_MODEL || n_heads != LM_N_HEADS || d_ff != LM_D_FF
-	    || max_ctx < 2 || max_ctx > LM_MAX_CTX || n_blocks != LM_N_BLOCKS)
+	if (max_ctx < 2 || max_ctx > LM_MAX_CTX) {
+		fprintf(stderr, "lm: checkpoint context %d is outside 2..%d "
+		    "(LM_MAX_CTX of this build)\n", max_ctx, LM_MAX_CTX);
+		return NULL;
+	}
+	/* The checkpoint carries its shape: build the model to it. */
+	if (lm_shape_set(d_model, n_heads, d_ff, n_blocks) != 0)
 		return NULL;
 	tok = NULL;
 	if (magic == (int)LM_MAGIC_BPE || magic == (int)LM_MAGIC_TIED) {

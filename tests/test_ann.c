@@ -862,6 +862,38 @@ static void test_lm_load_shorter_ctx(void)
 	lm_free(&a);
 }
 
+/*
+** Runtime shape: invalid shapes are refused, and once a model exists the
+** process keeps its shape, including against a checkpoint of another one.
+*/
+static void test_lm_shape_guard(void)
+{
+	lm *a;
+	FILE *fp;
+	int d;
+
+	assert(lm_shape_set(LM_D_MODEL, LM_N_HEADS, LM_D_FF, LM_N_BLOCKS) == 0);
+	assert(lm_shape_set(LM_D_MODEL + 1, LM_N_HEADS, LM_D_FF, LM_N_BLOCKS) == -1);
+	assert(lm_shape_set(LM_D_MODEL, 0, LM_D_FF, LM_N_BLOCKS) == -1);
+	srand(14);
+	a = lm_create();
+	assert(a);
+	assert(lm_shape_frozen());
+	d = LM_D_MODEL;
+	assert(lm_shape_set(2 * d, LM_N_HEADS, LM_D_FF, LM_N_BLOCKS) == -1);
+	assert(LM_D_MODEL == d);
+	assert(lm_save(a, "objects/test_lm_shape.bin") == 0);
+	d *= 2;
+	fp = fopen("objects/test_lm_shape.bin", "r+b");
+	assert(fp);
+	assert(fseek(fp, 2 * (long)sizeof(int), SEEK_SET) == 0);
+	assert(fwrite(&d, sizeof(int), 1, fp) == 1);
+	fclose(fp);
+	assert(lm_load("objects/test_lm_shape.bin") == NULL);
+	assert(LM_D_MODEL == d / 2);
+	lm_free(&a);
+}
+
 /* --lr-sched-from: warmup and cosine restart at the given Adam step. */
 static void test_lr_sched_from(void)
 {
@@ -1861,6 +1893,7 @@ int main(void)
 	test_lm_loss_mask();
 	test_lm_serialize_roundtrip();
 	test_lm_load_shorter_ctx();
+	test_lm_shape_guard();
 	test_lr_sched_from();
 	test_lm_merge_average();
 	test_lm_checkpoint_resume();

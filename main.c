@@ -1281,8 +1281,28 @@ static int run_lm_merge(int argc, char **argv)
 	return 0;
 }
 
+/*
+** --d-model / --heads / --d-ff / --blocks: the shape of a new model. A
+** loaded checkpoint keeps its own shape and overrides these.
+*/
+static int lm_shape_from_args(int argc, char **argv)
+{
+	char def[4][16];
+
+	sprintf(def[0], "%d", LM_D_MODEL);
+	sprintf(def[1], "%d", LM_N_HEADS);
+	sprintf(def[2], "%d", LM_D_FF);
+	sprintf(def[3], "%d", LM_N_BLOCKS);
+	return lm_shape_set(atoi(arg_value(argc, argv, "--d-model", def[0])),
+	    atoi(arg_value(argc, argv, "--heads", def[1])),
+	    atoi(arg_value(argc, argv, "--d-ff", def[2])),
+	    atoi(arg_value(argc, argv, "--blocks", def[3])));
+}
+
 static int run_lm(int argc, char **argv)
 {
+	if (lm_shape_from_args(argc, argv) != 0)
+		return 1;
 	if (argc >= 3 && arg_eq(argv[2], "train"))
 		return run_lm_train(argc, argv);
 	if (argc >= 3 && arg_eq(argv[2], "tower"))
@@ -1387,6 +1407,8 @@ int main(int argc, char *argv[])
 		printf("                 [--vocab PATH] [--tokenizer byte|bpe] [--vocab-size N]\n");
 		printf("                 [--bpe-max-bytes N] [--val-frac F] [--split doc|offset]\n");
 		printf("                 [--split-seed N] [--stream] [--shuffle-buf N] [--stride N]\n");
+		printf("                 [--d-model D] [--heads H] [--d-ff F] [--blocks L]\n");
+		printf("                 (shape of a new model; a resumed checkpoint keeps its own)\n");
 		printf("       ./anni lm train --bench-gpu [--tokens N] [--steps N]\n");
 		printf("       ./anni lm tower train [same flags as lm train] [--prompt TEXT]\n");
 		printf("       ./anni lm tower inspect --model PATH [--prompt TEXT]\n");

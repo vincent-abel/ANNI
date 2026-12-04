@@ -14,6 +14,48 @@
 #include "posenc.h"
 #include "resid.h"
 #include "tokenize.h"
+#include <stdio.h>
+
+lm_shape lm_shape_cur = { LM_DEFAULT_D_MODEL, LM_DEFAULT_N_HEADS,
+    LM_DEFAULT_D_FF, LM_DEFAULT_N_BLOCKS };
+static int g_shape_frozen;
+
+int lm_shape_set(int d_model, int n_heads, int d_ff, int n_blocks)
+{
+	if (d_model < 1 || n_heads < 1 || d_ff < 1 || n_blocks < 1
+	    || d_model % n_heads != 0) {
+		fprintf(stderr, "lm: invalid shape D=%d heads=%d FF=%d blocks=%d "
+		    "(D must be a multiple of heads)\n", d_model, n_heads, d_ff,
+		    n_blocks);
+		return -1;
+	}
+	if (d_model == lm_shape_cur.d_model && n_heads == lm_shape_cur.n_heads
+	    && d_ff == lm_shape_cur.d_ff && n_blocks == lm_shape_cur.n_blocks)
+		return 0;
+	if (g_shape_frozen) {
+		fprintf(stderr, "lm: shape D=%d heads=%d FF=%d blocks=%d asked, but "
+		    "this process already holds a D=%d heads=%d FF=%d blocks=%d "
+		    "model (one shape per process)\n", d_model, n_heads, d_ff,
+		    n_blocks, lm_shape_cur.d_model, lm_shape_cur.n_heads,
+		    lm_shape_cur.d_ff, lm_shape_cur.n_blocks);
+		return -1;
+	}
+	lm_shape_cur.d_model = d_model;
+	lm_shape_cur.n_heads = n_heads;
+	lm_shape_cur.d_ff = d_ff;
+	lm_shape_cur.n_blocks = n_blocks;
+	return 0;
+}
+
+void lm_shape_freeze(void)
+{
+	g_shape_frozen = 1;
+}
+
+int lm_shape_frozen(void)
+{
+	return g_shape_frozen;
+}
 
 static double rand_w(void)
 {
@@ -74,6 +116,7 @@ static lm *lm_create_with(vocab *v, bpe *tok, int tied)
 
 	if (!v)
 		return NULL;
+	lm_shape_freeze();
 	model = malloc(sizeof(lm));
 	if (!model) {
 		vocab_free(&v);

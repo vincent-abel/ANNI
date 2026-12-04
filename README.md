@@ -79,7 +79,7 @@ Trainable decoder-only LM in `lang/`: byte or BPE tokenizer, CUDA optional, BF16
 
 **Next:** **run1b**, about 1.0B params (30 blocks, `D=1536`, 12 heads of 128, SwiGLU, RMSNorm, RoPE, window 1024 then 2048) on the same 15.6B tokens; see [docs/run1b-plan.md](docs/run1b-plan.md).
 
-**Open:** runtime model config (**C1**), the modern block (**C6–C10**: RMSNorm, RoPE, SwiGLU, GQA), then Stage 3: chat template, data shards, multi-GPU, DPO, serve. See **Toward ChatGPT-class (code)**.
+**Open:** the modern block (**C6–C10**: RMSNorm, RoPE, SwiGLU, GQA), then Stage 3: chat template, data shards, multi-GPU, DPO, serve. See **Toward ChatGPT-class (code)**.
 
 ### Milestone map (code)
 
@@ -408,7 +408,7 @@ Same code, three times the parameters, four times the data.
 
 About 1.0B parameters on one 16 GB card: the modern block, a 1024–2048 window, and the memory work that makes it fit. Plan: [docs/run1b-plan.md](docs/run1b-plan.md).
 
-- [ ] **R1B1** Runtime model shape (**C1**), so one binary loads run555m and run1b
+- [x] **R1B1** Runtime model shape (**C1**): one binary loads talk-170m, run555m and any new shape; see [docs/runtime-shape.md](docs/runtime-shape.md)
 - [ ] **R1B2** Re-tokenize the 15.6B tokens with `EOS` between documents and deduplicate (**DAT3**, **DAT4**)
 - [ ] **R1B3** RMSNorm, RoPE, SwiGLU (**C6–C8**), plus QK-norm, z-loss and the 1/√(2L) init of the residual outputs
 - [ ] **R1B4** Flash attention for head size 128 (FA2 takes 16–64 today)
@@ -425,8 +425,8 @@ Single-node / few-GPU path between Target and ChatGPT-class. Still from-scratch 
 
 **Config & memory**
 
-- [ ] **C1** Runtime model config (not only `lm_config.h` macros): load `D`, heads, blocks, ctx, vocab from checkpoint header / JSON
-- [x] **C2** Grow to ~**100M–1B** params (example: D=768–2048, blocks=12–24, ctx=2048+) — 185M at ctx 2048, 555M training; still macros, so **C1** stays open
+- [x] **C1** Runtime model config: `D`, heads, FF and blocks come from the checkpoint header, or from `--d-model` / `--heads` / `--d-ff` / `--blocks` for a new model ([docs/runtime-shape.md](docs/runtime-shape.md)); the window limit `LM_MAX_CTX` stays compile-time
+- [x] **C2** Grow to ~**100M–1B** params (example: D=768–2048, blocks=12–24, ctx=2048+) — 185M at ctx 2048, 555M stopped at 77%
 - [x] **C3** Weight tying option (embed ↔ LM head): `--tied` (**BIG1**); bias-free linear layers not done
 - [x] **C4** Gradient checkpointing wired for packed train (`--act-checkpoint`, **S11**/R9)
 - [ ] **C5** Sharded checkpoint I/O (multi-file or mmap) so save/load fits host RAM
