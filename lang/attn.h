@@ -18,7 +18,17 @@ typedef struct	attn {
 	mat	*dwo;
 	int	n_heads;
 	int	d_head;
+	/* Block recipe parts copied from lm_arch_cur at attn_create. */
+	int	rope;		/* rotary positions on Q and K */
+	int	qk_norm;	/* parameter-free RMS norm of each Q / K head */
+	float	rope_theta;
 } attn;
+
+/*
+** QK-norm epsilon: q / sqrt(mean(q^2) + eps) per head. It only guards an
+** all-zero head: real heads have mean squares far above it.
+*/
+#define ATTN_QK_EPS	1e-6f
 
 typedef struct	attn_cache {
 	mat	*x_in;
@@ -36,6 +46,7 @@ typedef struct	attn_cache {
 	int	n_heads;
 	int	d_head;
 	int	causal;
+	ann_real	*qk_r;	/* 2 x T x n_heads RMS of the q, k heads (QK-norm), lazy */
 } attn_cache;
 
 attn	*attn_create(void);
@@ -81,6 +92,7 @@ typedef struct	attn_pcache {
 	int		n;		/* B*T */
 	int		n_heads;
 	int		d_head;
+	mat		*qk_r;		/* (2*B*T*H) x 1 RMS of the q, k heads (QK-norm), lazy */
 } attn_pcache;
 
 /* ANN_VRAM_LAZY=0 restores the eager allocation of never-touched buffers. */
@@ -98,5 +110,24 @@ int		attn_mha_forward_packed(mat *out, attn *a, const mat *x,
 			attn_pcache *c);
 int		attn_mha_backward_packed(mat *dx, const mat *dout, attn *a,
 			const attn_pcache *c);
+
+/*
+** RoPE and QK-norm in place on the rows of q or k (row stride ld, H heads
+** of dh). Per head, QK-norm divides by the RMS (written to r[row*H+h]; r
+** may be NULL without QK-norm), then RoPE rotates each pair (i, i + dh/2)
+** by pos * theta^(-2i/dh), pos = row % T. attn_qk_backward turns the
+** gradient g of the output z into the gradient of the projection:
+** g <- R^T (g - z mean(g.z)) / r. Host reference of the GPU kernels.
+*/
+int	attn_qk_forward(ann_real *x, int ld, int rows, int T, int H, int dh,
+		int qk_norm, int rope, float theta, ann_real *r);
+int	attn_qk_backward(ann_real *g, const ann_real *z, int ld, int rows,
+		int T, int H, int dh, int qk_norm, int rope, float theta,
+		const ann_real *r);
+/*
+** cos and sin of pos * theta^(-2i/dh), row-major [pos][i] for pos < T and
+** i < dh/2: built once per (dh, theta), grown with T. NULL on failure.
+*/
+const float	*attn_rope_table(int T, int dh, float theta, const float **sn);
 
 #endif

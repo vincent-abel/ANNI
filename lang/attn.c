@@ -43,17 +43,252 @@ static void copy_mat(mat *dst, const mat *src)
 	mat_host_dirty(dst);
 }
 
+/*
+** ---- RoPE and QK-norm (host reference) --------------------------------
+** Tables are read-only once built, so the OpenMP loops share them; they are
+** built before any parallel region.
+*/
+#define ROPE_TABS	4
+
+typedef struct	rope_tab {
+	int	dh;
+	float	theta;
+	int	T;
+	float	*cs;
+	float	*sn;
+} rope_tab;
+
+static rope_tab	g_rope_tab[ROPE_TABS];
+static int	g_rope_tab_rr;
+
+const float *attn_rope_table(int T, int dh, float theta, const float **sn)
+{
+	rope_tab *e;
+	float *cs;
+	float *s;
+	int half;
+	int i;
+	int p;
+
+	if (T <= 0 || dh < 2 || dh % 2 || !(theta > 0.0f) || !sn)
+		return NULL;
+	e = NULL;
+	for (i = 0; i < ROPE_TABS && !e; i++)
+		if (g_rope_tab[i].cs && g_rope_tab[i].dh == dh
+		    && g_rope_tab[i].theta == theta)
+			e = &g_rope_tab[i];
+	if (e && e->T >= T) {
+		*sn = e->sn;
+		return e->cs;
+	}
+	if (!e) {
+		for (i = 0; i < ROPE_TABS && !e; i++)
+			if (!g_rope_tab[i].cs)
+				e = &g_rope_tab[i];
+		if (!e)
+			e = &g_rope_tab[(g_rope_tab_rr++) % ROPE_TABS];
+	}
+	half = dh / 2;
+	cs = malloc((size_t)T * (size_t)half * sizeof(float));
+	s = malloc((size_t)T * (size_t)half * sizeof(float));
+	if (!cs || !s) {
+		free(cs);
+		free(s);
+		return NULL;
+	}
+	/* Angles in double: pos * theta^(-2i/dh) reaches thousands of radians. */
+	for (p = 0; p < T; p++)
+		for (i = 0; i < half; i++) {
+			double ang = (double)p
+			    * pow((double)theta, -2.0 * (double)i / (double)dh);
+
+			cs[p * half + i] = (float)cos(ang);
+			s[p * half + i] = (float)sin(ang);
+		}
+	free(e->cs);
+	free(e->sn);
+	e->cs = cs;
+	e->sn = s;
+	e->dh = dh;
+	e->theta = theta;
+	e->T = T;
+	*sn = s;
+	return cs;
+}
+
+int attn_qk_forward(ann_real *x, int ld, int rows, int T, int H, int dh,
+	int qk_norm, int rope, float theta, ann_real *r)
+{
+	const float *cs = NULL;
+	const float *sn = NULL;
+	int row;
+
+	if (!x || rows <= 0 || T <= 0 || H <= 0 || dh <= 0 || ld < H * dh
+	    || (qk_norm && !r))
+		return -1;
+	if (rope) {
+		cs = attn_rope_table(T < rows ? T : rows, dh, theta, &sn);
+		if (!cs)
+			return -1;
+	}
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+	for (row = 0; row < rows; row++) {
+		int h;
+		int i;
+		int half = dh / 2;
+		int pos = row % T;
+
+		for (h = 0; h < H; h++) {
+			ann_real *p = x + (size_t)row * ld + h * dh;
+
+			if (qk_norm) {
+				double ss = 0.0;
+				float rr;
+
+				for (i = 0; i < dh; i++)
+					ss += (double)p[i] * p[i];
+				rr = (float)sqrt(ss / dh + ATTN_QK_EPS);
+				r[(size_t)row * H + h] = rr;
+				for (i = 0; i < dh; i++)
+					p[i] = p[i] / rr;
+			}
+			if (rope) {
+				const float *c = cs + (size_t)pos * half;
+				const float *s = sn + (size_t)pos * half;
+
+				for (i = 0; i < half; i++) {
+					float x0 = p[i];
+					float x1 = p[i + half];
+
+					p[i] = x0 * c[i] - x1 * s[i];
+					p[i + half] = x0 * s[i] + x1 * c[i];
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+int attn_qk_backward(ann_real *g, const ann_real *z, int ld, int rows,
+	int T, int H, int dh, int qk_norm, int rope, float theta,
+	const ann_real *r)
+{
+	const float *cs = NULL;
+	const float *sn = NULL;
+	int row;
+
+	if (!g || rows <= 0 || T <= 0 || H <= 0 || dh <= 0 || ld < H * dh
+	    || (qk_norm && (!r || !z)))
+		return -1;
+	if (rope) {
+		cs = attn_rope_table(T < rows ? T : rows, dh, theta, &sn);
+		if (!cs)
+			return -1;
+	}
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+	for (row = 0; row < rows; row++) {
+		int h;
+		int i;
+		int half = dh / 2;
+		int pos = row % T;
+
+		for (h = 0; h < H; h++) {
+			ann_real *p = g + (size_t)row * ld + h * dh;
+
+			/*
+			** R is orthogonal, so mean(dy.y) of the norm's output y
+			** equals mean(dz.z) of the rotated one: the norm's
+			** backward runs before the inverse rotation.
+			*/
+			if (qk_norm) {
+				const ann_real *zp = z + (size_t)row * ld + h * dh;
+				double sd = 0.0;
+				float m;
+
+				for (i = 0; i < dh; i++)
+					sd += (double)p[i] * zp[i];
+				m = (float)(sd / dh);
+				for (i = 0; i < dh; i++)
+					p[i] -= zp[i] * m;
+			}
+			if (rope) {
+				const float *c = cs + (size_t)pos * half;
+				const float *s = sn + (size_t)pos * half;
+
+				for (i = 0; i < half; i++) {
+					float g0 = p[i];
+					float g1 = p[i + half];
+
+					p[i] = g0 * c[i] + g1 * s[i];
+					p[i + half] = g1 * c[i] - g0 * s[i];
+				}
+			}
+			if (qk_norm) {
+				float rr = r[(size_t)row * H + h];
+
+				for (i = 0; i < dh; i++)
+					p[i] = p[i] / rr;
+			}
+		}
+	}
+	return 0;
+}
+
+/* Host QK-norm / RoPE of the q and k rows; r holds 2 x rows x H. */
+static int qk_host_fwd(const attn *a, mat *q, mat *k, int T, ann_real *r)
+{
+	int n = q->rows;
+
+	if (attn_qk_forward(q->data, q->cols, n, T, a->n_heads, a->d_head,
+	    a->qk_norm, a->rope, a->rope_theta, r) != 0
+	    || attn_qk_forward(k->data, k->cols, n, T, a->n_heads, a->d_head,
+	    a->qk_norm, a->rope, a->rope_theta,
+	    r ? r + (size_t)n * a->n_heads : NULL) != 0)
+		return -1;
+	mat_host_dirty(q);
+	mat_host_dirty(k);
+	return 0;
+}
+
+static int qk_host_bwd(const attn *a, mat *dq, mat *dk, const mat *q,
+	const mat *k, int T, const ann_real *r)
+{
+	int n = dq->rows;
+
+	if (mat_ensure_host(dq) != 0 || mat_ensure_host(dk) != 0)
+		return -1;
+	if (attn_qk_backward(dq->data, q->data, dq->cols, n, T, a->n_heads,
+	    a->d_head, a->qk_norm, a->rope, a->rope_theta, r) != 0
+	    || attn_qk_backward(dk->data, k->data, dk->cols, n, T, a->n_heads,
+	    a->d_head, a->qk_norm, a->rope, a->rope_theta,
+	    r ? r + (size_t)n * a->n_heads : NULL) != 0)
+		return -1;
+	mat_host_dirty(dq);
+	mat_host_dirty(dk);
+	return 0;
+}
+
 attn *attn_create(void)
 {
 	attn *a;
 
 	if (LM_D_MODEL % LM_N_HEADS != 0)
 		return NULL;
+	if (lm_arch_cur.rope && (LM_D_HEAD % 2 != 0
+	    || !(lm_arch_cur.rope_theta > 0.0f)))
+		return NULL;
 	a = malloc(sizeof(attn));
 	if (!a)
 		return NULL;
 	a->n_heads = LM_N_HEADS;
 	a->d_head = LM_D_HEAD;
+	a->rope = lm_arch_cur.rope ? 1 : 0;
+	a->qk_norm = lm_arch_cur.qk_norm ? 1 : 0;
+	a->rope_theta = lm_arch_cur.rope_theta;
 	a->wq = mat_create(LM_D_MODEL, LM_D_MODEL);
 	a->wk = mat_create(LM_D_MODEL, LM_D_MODEL);
 	a->wv = mat_create(LM_D_MODEL, LM_D_MODEL);
@@ -71,6 +306,19 @@ attn *attn_create(void)
 	fill_rand(a->wk);
 	fill_rand(a->wv);
 	fill_rand(a->wo);
+	/*
+	** Every block adds its attention output to the residual stream: the
+	** 1/sqrt(2 L) start keeps the stream's variance from growing with depth
+	** in the run1b recipes. The legacy block keeps its init bit for bit.
+	*/
+	if (!lm_arch_is_legacy()) {
+		double s = 1.0 / sqrt(2.0 * (double)LM_N_BLOCKS);
+		int i;
+		int n = a->wo->rows * a->wo->cols;
+
+		for (i = 0; i < n; i++)
+			a->wo->data[i] = (ann_real)(a->wo->data[i] * s);
+	}
 	attn_zero_grad(a);
 	/* G1: persistent device twins for weights and grads (no-op on CPU). */
 	mat_try_pin(a->wq);
@@ -184,6 +432,7 @@ void attn_cache_free(attn_cache **c)
 	mat_free(&(*c)->v);
 	mat_free(&(*c)->concat);
 	free((*c)->softmax_tmp);
+	free((*c)->qk_r);
 	if ((*c)->attn_w) {
 		for (h = 0; h < (*c)->n_heads; h++)
 			mat_free(&(*c)->attn_w[h]);
@@ -419,6 +668,14 @@ int attn_mha_forward_cache(mat *out, attn *a, const mat *x, int causal,
 	if (mat_ensure_host(c->q) != 0 || mat_ensure_host(c->k) != 0
 	    || mat_ensure_host(c->v) != 0)
 		return -1;
+	/* One sequence: the position of a row is its index. */
+	if (a->rope || a->qk_norm) {
+		if (!c->qk_r)
+			c->qk_r = malloc((size_t)2 * c->T * a->n_heads
+			    * sizeof(ann_real));
+		if (!c->qk_r || qk_host_fwd(a, c->q, c->k, c->T, c->qk_r) != 0)
+			return -1;
+	}
 	mat_fill(c->concat, 0.0);
 	fail = 0;
 #ifdef _OPENMP
@@ -556,6 +813,9 @@ int attn_mha_backward(mat *dx, const mat *dout, attn *a, const attn_cache *c)
 		write_head(dk, dk_h, h, a->d_head);
 		write_head(dv, dv_h, h, a->d_head);
 	}
+	if ((a->rope || a->qk_norm)
+	    && qk_host_bwd(a, dq, dk, c->q, c->k, T, c->qk_r) != 0)
+		goto fail;
 
 	if (mat_outer_add(a->dwq, c->x_in, dq) != 0)
 		goto fail;
@@ -793,6 +1053,7 @@ void attn_pcache_free(attn_pcache **c)
 	mat_free(&(*c)->dv);
 	mat_free(&(*c)->dconcat);
 	mat_free(&(*c)->dtmp);
+	mat_free(&(*c)->qk_r);
 	if ((*c)->seq) {
 		for (b = 0; b < (*c)->B; b++)
 			attn_cache_free(&(*c)->seq[b]);
@@ -824,6 +1085,45 @@ static void write_head_rows(mat *dst, const mat *src, int row0, int head,
 		memcpy(&dst->data[(size_t)(row0 + t) * dst->cols + head * d_head],
 		    &src->data[t * src->cols],
 		    (size_t)d_head * sizeof(ann_real));
+}
+
+/*
+** QK-norm / RoPE of the packed q and k, between the projection and the
+** attention kernels, so every attention path (FA2 on the BF16 qkv rows,
+** tensor-core, tiled, host) sees the rotated rows unchanged. The RMS
+** buffer is created by the first (uncaptured) forward, like the backward
+** scratch.
+*/
+static int pcache_qk_fwd(attn *a, attn_pcache *c)
+{
+	int rc;
+
+	rc = gpu_r1b_qk_fwd(c->q, c->k, c->qk_r, c->B, c->T, a->n_heads,
+	    a->d_head, a->qk_norm, a->rope, a->rope_theta);
+	if (rc == 0)
+		return 0;
+	if (rc < -1)
+		return -1;	/* the BF16 qkv rows hold Q and K: no host copy */
+	if (mat_ensure_host(c->q) != 0 || mat_ensure_host(c->k) != 0
+	    || mat_ensure_host(c->qk_r) != 0
+	    || qk_host_fwd(a, c->q, c->k, c->T, c->qk_r->data) != 0)
+		return -1;
+	mat_host_dirty(c->qk_r);
+	return 0;
+}
+
+/* dq, dk of the rotated rows -> of the projections; the inverse of the above. */
+static int pcache_qk_bwd(attn *a, attn_pcache *c, mat *dq, mat *dk)
+{
+	/* The GPU attention paths leave dq / dk (or their BF16 rows) on the device. */
+	if (c->fused)
+		return gpu_r1b_qk_bwd(dq, dk, c->q, c->k, c->qk_r, c->B, c->T,
+		    a->n_heads, a->d_head, a->qk_norm, a->rope, a->rope_theta,
+		    c->fused == 5) == 0 ? 0 : -1;
+	if (mat_ensure_host(c->q) != 0 || mat_ensure_host(c->k) != 0
+	    || mat_ensure_host(c->qk_r) != 0)
+		return -1;
+	return qk_host_bwd(a, dq, dk, c->q, c->k, c->T, c->qk_r->data);
 }
 
 /* Output projection: out = concat Wo (+ res when given, fused on BF16). */
@@ -868,9 +1168,25 @@ int attn_mha_forward_packed_res(mat *out, attn *a, const mat *x,
 	c->x_in = (mat *)x;
 	c->x_in_alias = 1;
 	/* Fat projections: one (B*T) x D GEMM each (one BF16 GEMM when the fused attention follows). */
+	if (a->rope || a->qk_norm) {
+		if (!c->qk_r) {
+			c->qk_r = mat_create_dev(2 * c->n * nh, 1);
+			if (!c->qk_r)
+				return -1;
+			mat_try_pin(c->qk_r);
+		}
+		/*
+		** A forward without backward (eval) leaves the layer's BF16 qkv
+		** rows live: clear them, so only rows this projection writes
+		** are taken for Q and K below.
+		*/
+		gpu_r1b_qk_slot_reset(c->q);
+	}
 	if (g_flash_attn && c->lse && gpu_attn_fa_usable(T, a->d_head))
 		gpu_attn_qkv_bf16_hint(T, a->d_head);
 	if (attn_qkv_project(c->q, c->k, c->v, a, x) != 0)
+		return -1;
+	if ((a->rope || a->qk_norm) && pcache_qk_fwd(a, c) != 0)
 		return -1;
 	/*
 	** Under --flash-attn in BF16 with T % 64 == 0 and no seqlens the FA2
@@ -1131,6 +1447,8 @@ int attn_mha_backward_packed(mat *dx, const mat *dout, attn *a,
 	mat_host_dirty(dk);
 	mat_host_dirty(dv);
 proj:
+	if ((a->rope || a->qk_norm) && pcache_qk_bwd(a, c, dq, dk) != 0)
+		return -1;
 	/*
 	** The FA2 backward may have left [dQ|dK|dV] as one BF16 row block
 	** (B3): one dgrad GEMM with K = 3 D and one batched wgrad. Its dK and
