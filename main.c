@@ -785,16 +785,33 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 	if (lm_train_budget_reached())
 		printf("LM token budget %ld reached\n", token_budget);
 	printf("LM train NLL %.4f\n", loss);
+	/* Free optimizer VRAM and unalias weights before the final probe. */
+	lm_adam_free(&opt);
 	if (eval_every > 0) {
+		lm_weights_to_device(model);
 		if (vstream) {
 			val_nll = lm_nll_stream(model, vstream, eval_windows);
-			if (val_nll >= 0.0)
-				printf("LM val window NLL %.4f\n", val_nll);
+			if (val_nll < 0.0) {
+				fprintf(stderr,
+				    "lm train: final val probe failed\n");
+				goto done;
+			}
+			printf("LM val window NLL %.4f\n", val_nll);
 		} else if (val_ds) {
 			win_nll = lm_nll_windows(model, val_ds, eval_windows);
+			if (win_nll < 0.0) {
+				fprintf(stderr,
+				    "lm train: final val probe failed\n");
+				goto done;
+			}
 			printf("LM val window NLL %.4f\n", win_nll);
 		} else if (!stream) {
 			win_nll = lm_nll_windows(model, ds, eval_windows);
+			if (win_nll < 0.0) {
+				fprintf(stderr,
+				    "lm train: final train probe failed\n");
+				goto done;
+			}
 			printf("LM train window NLL %.4f\n", win_nll);
 		}
 	}
@@ -806,12 +823,12 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 done:
 	if (tower_on)
 		tower_train_end();
+	lm_adam_free(&opt);
 	lm_free(&model);
 	text_dataset_free(&ds);
 	text_dataset_free(&val_ds);
 	text_stream_free(&tstream);
 	text_stream_free(&vstream);
-	lm_adam_free(&opt);
 	return rc;
 }
 

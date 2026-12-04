@@ -86,6 +86,8 @@ void	lm_train_set_cuda_graphs(int on);
 void	lm_train_set_compute_prec(int prec);
 void	lm_train_set_fp8(int on);
 void	lm_train_set_fp8_dgrad(int on);
+/* Training FLOPs per token (6*(block+head) + 6*L*T*D; ANN_TF_LEGACY=1 for old). */
+double	lm_train_flops_per_token(int vocab, int swiglu, int window);
 /* S7: Flash-style attn (no persistent B·H·T·T weights). */
 void	lm_train_set_flash_attn(int on);
 /* S13: optional CPU offload of Adam m/v between steps. */

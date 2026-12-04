@@ -27,6 +27,7 @@
 #include "lm.h"
 #include "lm_adam.h"
 #include "lm_serialize.h"
+#include "lm_train.h"
 
 #define B 4
 #define T 64	/* multiple of 64: exercises the fused FA2 attention */
@@ -706,8 +707,10 @@ static double long_ctx_pass(int prec, int *fused, float **snaps, int *nt,
 	m = lm_create();
 	opt = lm_adam_create(m);
 	assert(m && opt);
-	gpu_set_fp8(0);
-	gpu_set_compute_prec(prec);
+	gpu_set_compute_prec(prec == PREC_FP8 ? GPU_PREC_BF16 : prec);
+	gpu_set_fp8(prec == PREC_FP8);
+	if (prec == PREC_FP8)
+		gpu_set_fp8_dgrad(1);
 	attn_set_flash(1);
 	lm_weights_to_device(m);
 	c = lm_cache_create_packed(LB, LT);
@@ -732,6 +735,7 @@ static double long_ctx_pass(int prec, int *fused, float **snaps, int *nt,
 		assert(snaps[i] && mat_pull_host(g[i]) == 0);
 		memcpy(snaps[i], g[i]->data, (size_t)sizes[i] * sizeof(float));
 	}
+	gpu_set_fp8(0);
 	gpu_set_sync_mode(GPU_SYNC_EAGER);
 	lm_weights_ensure_host(m);
 	lm_adam_free(&opt);
@@ -745,22 +749,28 @@ static void check_long_ctx(void)
 {
 	static float *s32[NT];
 	static float *s16[NT];
+	static float *s8[NT];
 	int sizes[NT];
 	char names[NT][16];
 	int nt;
 	int f32;
 	int f16;
+	int f8;
 	double l32;
 	double l16;
+	double l8;
 	int i;
 	int j;
 	int bad = 0;
 
 	l32 = long_ctx_pass(GPU_PREC_FP32, &f32, s32, &nt, sizes, names);
 	l16 = long_ctx_pass(GPU_PREC_BF16, &f16, s16, &nt, sizes, names);
-	printf("  T=%d loss fp32 %.5f (attn path %d) bf16 %.5f (attn path %d)\n",
-	    LT, l32, f32, l16, f16);
+	l8 = long_ctx_pass(PREC_FP8, &f8, s8, &nt, sizes, names);
+	printf("  T=%d loss fp32 %.5f (path %d) bf16 %.5f (path %d) fp8 %.5f (path %d)\n",
+	    LT, l32, f32, l16, f16, l8, f8);
 	assert(f16 == 5);
+	assert(f8 == 5);
+	assert(fabs(l32 - l8) < 3e-2);
 	if (fabs(l32 - l16) > 2e-3)
 		bad = 1;
 	for (i = 0; i < nt; i++) {
@@ -786,6 +796,7 @@ static void check_long_ctx(void)
 		}
 		free(s32[i]);
 		free(s16[i]);
+		free(s8[i]);
 	}
 	assert(!bad);
 }
@@ -884,6 +895,112 @@ static void check_long_prefill(void)
 #include "r1b_opt_gpu.inc"
 #include "r1b_lm_gpu.inc"
 
+static void test_lm_nll_no_vram_leak(void)
+{
+	lm *m;
+	size_t fr0, fr1, tot;
+	int ids[64];
+	int i;
+	double v0, v;
+
+	for (i = 0; i < 64; i++)
+		ids[i] = i % 32;
+	m = lm_create();
+	assert(m);
+	lm_weights_to_device(m);
+	/* Warm up lazy static buffers. */
+	v0 = lm_nll(m, ids, 64);
+	assert(v0 > 0.0 && isfinite(v0));
+	assert(gpu_mem_info(&fr0, &tot) == 0);
+	for (i = 0; i < 64; i++) {
+		v = lm_nll(m, ids, 64);
+		assert(v > 0.0 && isfinite(v));
+		assert(fabs(v - v0) < 1e-4);
+	}
+	assert(gpu_mem_info(&fr1, &tot) == 0);
+	/* Allow small allocator jitter, but no per-call leak. */
+	assert(fr1 + (size_t)4 * 1024 * 1024 >= fr0);
+	lm_free(&m);
+}
+
+static void test_lm_eval_run_bf16_fa2(void)
+{
+	const char *ckpt = "objects/test_eval_run.bin";
+	const char *txt = "objects/test_eval_run.txt";
+	const char *files[1];
+	lm_eval_result res[1];
+	lm *m;
+	FILE *fp;
+	int i;
+
+	srand(4321);
+	m = lm_create();
+	assert(m && lm_save(m, ckpt) == 0);
+	lm_free(&m);
+	fp = fopen(txt, "wb");
+	assert(fp);
+	for (i = 0; i < 4096; i++)
+		fputc('a' + (i % 26), fp);
+	fclose(fp);
+	gpu_set_compute_prec(GPU_PREC_FP32);
+	gpu_set_sync_mode(GPU_SYNC_EAGER);
+	attn_set_flash(0);
+	files[0] = txt;
+	assert(lm_eval_run(ckpt, files, 1, 512, 4, NULL, res) == 0);
+	assert(res[0].windows == 4 && res[0].nll > 0.0 && isfinite(res[0].nll));
+	/* Restores caller's GPU state on return. */
+	assert(gpu_compute_prec() == GPU_PREC_FP32);
+	assert(gpu_sync_mode() == GPU_SYNC_EAGER);
+	assert(attn_flash_enabled() == 0);
+	remove(ckpt);
+	remove(txt);
+	printf("  lm_eval_run (T=512, BF16+FA2): val NLL %.4f\n", res[0].nll);
+}
+
+static void test_fp8_wgrad_vs_fp32(void)
+{
+	const int WT = 64, WM = 64, WN = 64;
+	mat *a = mat_create(WT, WM);
+	mat *b = mat_create(WT, WN);
+	mat *c32 = mat_create(WM, WN);
+	mat *c8 = mat_create(WM, WN);
+	double num = 0.0, den = 0.0, rel;
+	int i;
+
+	assert(a && b && c32 && c8);
+	srand(555);
+	for (i = 0; i < WT * WM; i++)
+		a->data[i] = (float)((double)rand() / RAND_MAX - 0.5);
+	for (i = 0; i < WT * WN; i++)
+		b->data[i] = (float)((double)rand() / RAND_MAX - 0.5);
+	mat_host_dirty(a);
+	mat_host_dirty(b);
+	gpu_set_fp8(0);
+	gpu_set_compute_prec(GPU_PREC_FP32);
+	assert(mat_outer_add(c32, a, b) == 0 && mat_pull_host(c32) == 0);
+	gpu_set_compute_prec(GPU_PREC_BF16);
+	gpu_set_fp8(1);
+	gpu_set_fp8_wgrad(1);
+	/* Two passes so delayed scales warm up on pass 1 and run accurately on pass 2. */
+	assert(mat_outer_add(c8, a, b) == 0);
+	mat_zero(c8);
+	assert(mat_outer_add(c8, a, b) == 0 && mat_pull_host(c8) == 0);
+	gpu_set_fp8(0);
+	gpu_set_compute_prec(GPU_PREC_FP32);
+	for (i = 0; i < WM * WN; i++) {
+		double d = c32->data[i] - c8->data[i];
+		num += d * d;
+		den += (double)c32->data[i] * c32->data[i];
+	}
+	rel = sqrt(num / (den + 1e-30));
+	printf("  fp8 wgrad (64x64x64) vs fp32: rel L2 err %.3e\n", rel);
+	assert(rel < 0.15);
+	mat_free(&a);
+	mat_free(&b);
+	mat_free(&c32);
+	mat_free(&c8);
+}
+
 int main(void)
 {
 	if (!gpu_available()) {
@@ -902,6 +1019,9 @@ int main(void)
 	test_free_leaves_no_cuda_error();
 	test_checkpoint_round_trip();
 	test_probe_packed();
+	test_lm_nll_no_vram_leak();
+	test_lm_eval_run_bf16_fa2();
+	test_fp8_wgrad_vs_fp32();
 	printf("bf16 vs fp32\n");
 	check_tracks_fp32("bf16", GPU_PREC_BF16, 2e-3, 0.2, 0.1);
 	printf("fp8 (E4M3 fwd, E5M2 dgrad) vs fp32\n");

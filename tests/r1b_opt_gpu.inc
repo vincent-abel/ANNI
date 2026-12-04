@@ -343,6 +343,7 @@ static void r1b_opt_gpu_resume(void)
 	assert(r.m && r.opt && r.opt->t == 2);
 	r1b_opt_rig_flags(&r);
 	lm_weights_to_device(r.m);
+	assert(lm_adam_to_device(r.opt) == 0);
 	r.c = lm_cache_create_packed(B, T);
 	r.dh = mat_create(B * T, LM_D_MODEL);
 	assert(r.c && r.dh);
@@ -425,6 +426,43 @@ static void r1b_opt_gpu_legacy(void)
 	free(got);
 }
 
+/* BF16 master drops the FP32 d_param flat (4 B/param saved) and still pulls to host. */
+static void r1b_opt_gpu_no_fp32_master(void)
+{
+	rig r;
+	size_t fp32_bytes;
+	size_t bf16_bytes;
+	int i;
+	int nonzero = 0;
+
+	rig_open(&r, GPU_PREC_BF16);
+	r1b_opt_gpu_steps(&r, 0, 1, 1e-3);
+	assert(r.opt->d_param != NULL);
+	fp32_bytes = lm_adam_device_bytes(r.opt);
+	rig_close(&r);
+
+	rig_open(&r, GPU_PREC_BF16);
+	lm_adam_set_bf16_master(r.opt, 1);
+	r1b_opt_gpu_steps(&r, 0, 2, 2e-3);
+	assert(r.opt->d_param == NULL);
+	assert(r.opt->d_param_bf16 != NULL);
+	bf16_bytes = lm_adam_device_bytes(r.opt);
+	assert(fp32_bytes - bf16_bytes == (size_t)r.opt->n * 4u);
+	lm_weights_ensure_host(r.m);
+	for (i = 0; i < r.opt->n; i++) {
+		float w = *r.opt->slots[i].param;
+
+		assert(isfinite(w));
+		assert(r1b_bf16_rne(w) == w);
+		if (w != 0.0f)
+			nonzero++;
+	}
+	assert(nonzero > 0);
+	printf("  r1b_opt: BF16-only master: d_param NULL, saved %zu bytes (4 B x %d params)\n",
+	    fp32_bytes - bf16_bytes, r.opt->n);
+	rig_close(&r);
+}
+
 static void test_r1b_opt_gpu(void)
 {
 	if (!gpu_available())
@@ -435,6 +473,7 @@ static void test_r1b_opt_gpu(void)
 	r1b_opt_gpu_one(64, 256, 1);
 	r1b_opt_gpu_one(256, 64, 1);
 	r1b_opt_gpu_legacy();
+	r1b_opt_gpu_no_fp32_master();
 	r1b_opt_gpu_trains();
 	g_r1b_opt_on = 0;
 	r1b_opt_gpu_resume();

@@ -24,6 +24,9 @@ int	gpu_swiglu_fwd(ann_real *hidden, ann_real *pre, const ann_real *bias,
 */
 int	gpu_swiglu_bwd(ann_real *dpre, const ann_real *dh, const ann_real *pre,
 		int rows, int ff);
+/* Same, with db1 (2 ff, host vector) column-sum accumulated on device. */
+int	gpu_swiglu_bwd_db1(ann_real *dpre, const ann_real *dh,
+		const ann_real *pre, ann_real *db1, int rows, int ff);
 /* Kernel launches so far (tests check that the GPU path really ran). */
 long	gpu_swiglu_launches(void);
 

@@ -127,6 +127,7 @@ ffn_cache *ffn_cache_create(int T)
 	c = malloc(sizeof(ffn_cache));
 	if (!c)
 		return NULL;
+	memset(c, 0, sizeof(*c));
 	c->T = T;
 	c->x_in = mat_create_dev(T, LM_D_MODEL);
 	/* pre_act only serves the non-fused paths: allocated on first use (64 MB per layer at T=4096). */
@@ -243,6 +244,7 @@ static int ffn_swiglu_backward(mat *dx, mat *dh, ffn *f, const ffn_cache *c)
 	const ann_real *pp;
 	int t;
 	int j;
+	int db1_fused = 0;
 
 	if (!c->pre_act || c->pre_act->cols != 2 * F || c->pre_act->rows != T)
 		return -1;
@@ -259,7 +261,11 @@ static int ffn_swiglu_backward(mat *dx, mat *dh, ffn *f, const ffn_cache *c)
 	dp = mat_compute_ptr(dpre);
 	dhp = mat_compute_ptr_const(dh);
 	pp = mat_compute_ptr_const(c->pre_act);
-	if (dp && dhp && pp && gpu_swiglu_bwd(dp, dhp, pp, T, F) == 0)
+	if (dp && dhp && pp
+	    && gpu_swiglu_bwd_db1(dp, dhp, pp, f->db1->data, T, F) == 0) {
+		mat_mark_written(dpre, dp);
+		db1_fused = 1;
+	} else if (dp && dhp && pp && gpu_swiglu_bwd(dp, dhp, pp, T, F) == 0)
 		mat_mark_written(dpre, dp);
 	else {
 		if (mat_ensure_host(dh) != 0
@@ -287,14 +293,16 @@ static int ffn_swiglu_backward(mat *dx, mat *dh, ffn *f, const ffn_cache *c)
 	}
 	if (mat_outer_add(f->dw1, c->x_in, dpre) != 0)
 		return -1;
-	dp = mat_compute_ptr(dpre);
-	if (!dp || gpu_mat_col_sum_add(f->db1->data, dp, T, 2 * F) != 0) {
-		if (mat_ensure_host(dpre) != 0 || !dpre->data)
-			return -1;
-		for (t = 0; t < T; t++) {
-			for (j = 0; j < 2 * F; j++)
-				f->db1->data[j] += dpre->data[
-				    (size_t)t * 2 * F + j];
+	if (!db1_fused) {
+		dp = mat_compute_ptr(dpre);
+		if (!dp || gpu_mat_col_sum_add(f->db1->data, dp, T, 2 * F) != 0) {
+			if (mat_ensure_host(dpre) != 0 || !dpre->data)
+				return -1;
+			for (t = 0; t < T; t++) {
+				for (j = 0; j < 2 * F; j++)
+					f->db1->data[j] += dpre->data[
+					    (size_t)t * 2 * F + j];
+			}
 		}
 	}
 	return mat_mul_wt(dx, dpre, f->w1);

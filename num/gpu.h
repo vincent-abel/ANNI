@@ -23,12 +23,14 @@ int	gpu_sync_mode(void);
 #define GPU_PREC_FP32	0
 #define GPU_PREC_BF16	1
 void	gpu_set_compute_prec(int prec);	/* FP32/BF16 */
+int	gpu_compute_prec(void);
 /*
-** Mixed FP8: E4M3 forward, E5M2 dgrad, BF16 wgrad, FP32 Adam. gpu_set_fp8(1)
-** also enables dgrad. Wgrad never uses FP8 (outer-product underflow).
+** Mixed FP8: E4M3 forward, E5M2 dgrad, E4M3xE5M2 wgrad, FP32 Adam.
+** gpu_set_fp8(1) enables all three (ANN_FP8_WGRAD=0 keeps BF16 wgrad).
 */
 void	gpu_set_fp8(int on);
 void	gpu_set_fp8_dgrad(int on);
+void	gpu_set_fp8_wgrad(int on);
 int	gpu_fp8(void);
 /*
 ** Block until all queued device work finishes. In GPU_SYNC_BATCH mode the
@@ -71,6 +73,9 @@ void	gpu_op_prof_dump(void);
 void	gpu_adam_set_bf16_flat(void *bf16, const ann_real *fp32, int n);
 /* One-shot FP32→BF16 of the flat Adam buffer (call once after alias setup). */
 int	gpu_adam_seed_bf16_flat(void *bf16, const ann_real *fp32, int n);
+/* Pull a BF16-only master weight slice to host FP32; 1 if not in BF16-only flat, -1 on error. */
+int	gpu_adam_pull_bf16_wt(ann_real *host_dst, const ann_real *dev_ptr,
+		size_t n);
 /* Last device CE sum from gpu_ce_delta_from_softmax (for graph replay NLL). */
 int	gpu_ce_fetch_mean(double *mean_ce, int rows);
 
@@ -347,6 +352,7 @@ unsigned	gpu_param_epoch(void);
 int	gpu_ids_stage(const int *ids, const int *alias, int n);
 void	gpu_ids_unstage(void);
 const int	*gpu_ce_targets_staged(const int *ids, int B, int T);
+const int	*gpu_ce_targets_staged_padded(const int *ids, int B, int T);
 
 /*
 ** Single-stream decode. Weight mats are device twins (row-major Din x Dout);

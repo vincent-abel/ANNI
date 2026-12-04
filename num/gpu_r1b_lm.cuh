@@ -105,6 +105,86 @@ __global__ static void r1b_ce_zloss_kernel(ann_real *x, const int *tgt, int V,
 		atomicAdd(z_sum, lse * lse);
 }
 
+/*
+** Fused BF16 z-loss head (any V, including V = 100k): 2-pass online softmax
+** with optional bias add, CE + z-loss sums, db_head accumulation, and
+** lockstep in-place BF16 delta write over the row's first half (stride 2*V
+** BF16 elems). Because 2*(base + blockDim.x) <= 4*base for every base >=
+** blockDim.x, a __syncthreads() between load and store in each chunk is
+** race-free without holding the row in registers.
+*/
+__global__ static void r1b_ce_zloss_bf16_kernel(ann_real *x, const int *tgt,
+	int V, float two_coef, const ann_real *bias, ann_real *db,
+	float *ce_sum, float *z_sum)
+{
+	__shared__ ann_real sh[EW_BLOCK];
+	ann_real *row = x + (size_t)blockIdx.x * (size_t)V;
+	__nv_bfloat16 *drow = (__nv_bfloat16 *)row;
+	const int t = tgt[blockIdx.x];
+	float m = -INFINITY;
+	float s = 0.0f;
+	float m_blk;
+	float lse;
+	float inv;
+	float g;
+	int base;
+
+	if (t < 0 || t >= V) {
+		for (base = 0; base < V; base += blockDim.x) {
+			int j = base + threadIdx.x;
+
+			if (j < V)
+				drow[j] = __float2bfloat16_rn(0.0f);
+		}
+		return;
+	}
+	/* Pass 1: online max + sum of exp in one read of the row. */
+	for (base = 0; base < V; base += blockDim.x) {
+		int j = base + threadIdx.x;
+
+		if (j < V) {
+			float v = bias ? row[j] + bias[j] : row[j];
+
+			if (v > m) {
+				s = s * expf(m - v) + 1.0f;
+				m = v;
+			} else {
+				s += expf(v - m);
+			}
+		}
+	}
+	m_blk = ew_block_max(m, sh);
+	s = s * expf(m - m_blk);
+	s = ew_block_sum(s, sh);
+	lse = m_blk + logf(s);
+	inv = 1.0f / s;
+	g = 1.0f + two_coef * lse;
+	/* Pass 2: compute delta, accumulate db, write BF16 delta in lockstep. */
+	for (base = 0; base < V; base += blockDim.x) {
+		int j = base + threadIdx.x;
+		float d = 0.0f;
+
+		if (j < V) {
+			float v = bias ? row[j] + bias[j] : row[j];
+			float p = expf(v - m_blk) * inv;
+
+			d = p * g;
+			if (j == t) {
+				float pc = p < 1e-12f ? 1e-12f : p;
+
+				atomicAdd(ce_sum, -logf(pc));
+				d -= 1.0f;
+			}
+			atomicAdd(&db[j], d);
+		}
+		__syncthreads();
+		if (j < V)
+			drow[j] = __float2bfloat16_rn(d);
+	}
+	if (threadIdx.x == 0)
+		atomicAdd(z_sum, lse * lse);
+}
+
 static float *g_r1b_z_dev;
 static float *g_r1b_z_pin;
 static int g_r1b_z_ok;	/* a z sum was mirrored to g_r1b_z_pin */
@@ -241,6 +321,125 @@ early:
 	pthread_mutex_unlock(&g_ew_mu);
 	return -1;
 late:
+	pthread_mutex_unlock(&g_ew_mu);
+	return -2;
+}
+
+extern "C" int gpu_r1b_ce_zloss_bf16(ann_real *logits, const int *tgt,
+	int rows, int V, double coef, const ann_real *bias, ann_real *db_host,
+	double *mean_ce)
+{
+	OpScope _op(OP_CE);
+	static int on = -1;
+	static h2d_stage s_tgt;
+	ew_ref rt;
+	ew_ref rb;
+	colsum_acc *acc;
+	size_t need_db;
+	size_t n;
+	int capturing;
+
+	if (on < 0) {
+		const char *ev = getenv("ANN_CE_BF16");
+
+		on = (ev && ev[0] == '0') ? 0 : 1;
+	}
+	if (!on || !logits || !tgt || !db_host || rows <= 0 || V <= 0
+	    || coef <= 0.0 || !gpu_available() || g_compute_prec != GPU_PREC_BF16
+	    || g_sync_mode == GPU_SYNC_EAGER
+	    || !ew_is_dev(logits))
+		return -1;
+	n = (size_t)rows * (size_t)V;
+	if (n > (size_t)0x7fffffff)
+		return -1;
+	need_db = (size_t)V * sizeof(ann_real);
+	capturing = stream_is_capturing();
+	pthread_mutex_lock(&g_ew_mu);
+	if (!g_ce_dev || !g_ce_host_pinned || !g_r1b_z_dev || !g_r1b_z_pin) {
+		if (capturing)
+			goto bf_early;
+		if (!g_ce_dev && cudaMalloc((void **)&g_ce_dev, sizeof(float))
+		    != cudaSuccess) {
+			g_ce_dev = NULL;
+			goto bf_early;
+		}
+		if (!g_ce_host_pinned
+		    && cudaHostAlloc((void **)&g_ce_host_pinned, sizeof(float),
+		    cudaHostAllocDefault) != cudaSuccess) {
+			g_ce_host_pinned = NULL;
+			goto bf_early;
+		}
+		if (!g_r1b_z_dev && cudaMalloc((void **)&g_r1b_z_dev,
+		    sizeof(float)) != cudaSuccess) {
+			g_r1b_z_dev = NULL;
+			goto bf_early;
+		}
+		if (!g_r1b_z_pin
+		    && cudaHostAlloc((void **)&g_r1b_z_pin, sizeof(float),
+		    cudaHostAllocDefault) != cudaSuccess) {
+			g_r1b_z_pin = NULL;
+			goto bf_early;
+		}
+	}
+	if (ew_is_dev(tgt))
+		rt.dev = (ann_real *)tgt;
+	else if (capturing)
+		goto bf_early;
+	else {
+		size_t nbt = (size_t)rows * sizeof(int);
+
+		rt.dev = (ann_real *)h2d_stage_put(&s_tgt, tgt, nbt);
+		if (!rt.dev && ew_acquire(&rt, 1, tgt, nbt, 1, 0) != 0)
+			goto bf_early;
+	}
+	rb.dev = NULL;
+	if (bias && ew_acquire_param(&rb, 2, bias, need_db) != 0)
+		goto bf_early;
+	acc = colsum_acc_get(db_host, V);
+	if (!acc)
+		goto bf_early;
+	cudaMemsetAsync(g_ce_dev, 0, sizeof(float), g_st);
+	cudaMemsetAsync(g_r1b_z_dev, 0, sizeof(float), g_st);
+	r1b_ce_zloss_bf16_kernel<<<rows, ew_block_for(V), 0, g_st>>>(logits,
+	    (const int *)rt.dev, V, (float)(2.0 * coef), rb.dev, acc->dev,
+	    g_ce_dev, g_r1b_z_dev);
+	if (ew_launch_ok() != 0)
+		goto bf_late;
+	acc->dirty = 1;
+	if (cudaMemcpyAsync(g_ce_host_pinned, g_ce_dev, sizeof(float),
+	    cudaMemcpyDeviceToHost, g_st) != cudaSuccess
+	    || cudaMemcpyAsync(g_r1b_z_pin, g_r1b_z_dev, sizeof(float),
+	    cudaMemcpyDeviceToHost, g_st) != cudaSuccess)
+		goto bf_late;
+	g_ce_last_rows = rows;
+	g_r1b_z_ok = 1;
+	if (mean_ce && !capturing) {
+		if (cudaStreamSynchronize(g_st) != cudaSuccess)
+			goto bf_late;
+		*mean_ce = (double)(*g_ce_host_pinned) / (double)rows;
+	}
+	if (ew_finish_sync(0) != 0)
+		goto bf_late;
+	pthread_mutex_unlock(&g_ew_mu);
+	pthread_mutex_lock(&g_gemm_mu);
+	g_grad_twin[GRAD_TWIN_INPLACE].half = (void *)logits;
+	g_grad_twin[GRAD_TWIN_INPLACE].cap = 0;
+	g_grad_twin[GRAD_TWIN_INPLACE].src = logits;
+	g_grad_twin[GRAD_TWIN_INPLACE].n = n;
+	g_grad_twin[GRAD_TWIN_INPLACE].ld = 2 * V;
+	g_ce_inplace_used = 0;
+	pthread_mutex_unlock(&g_gemm_mu);
+	{
+		static int reported;
+
+		if (!reported++)
+			fprintf(stderr, "[lm] z-loss head: bias, online softmax, CE, z term and BF16 delta in one kernel\n");
+	}
+	return 0;
+bf_early:
+	pthread_mutex_unlock(&g_ew_mu);
+	return -1;
+bf_late:
 	pthread_mutex_unlock(&g_ew_mu);
 	return -2;
 }

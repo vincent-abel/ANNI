@@ -750,8 +750,8 @@ static int ce_rows_backward(lm *model, const mat *hv, const int *tgt, int rows,
 	** tgt_dev: device targets (gpu_ce_targets_staged), every row has one
 	** and only the device CE below can read them.
 	*/
-	if (tgt_dev)
-		n_valid = rows;
+	if (tgt_dev > 0)
+		n_valid = tgt_dev == 1 ? rows : tgt_dev;
 	for (t = 0; !tgt_dev && t < rows; t++) {
 		if (tgt[t] < -1 || tgt[t] >= V)
 			return -1;
@@ -771,7 +771,7 @@ static int ce_rows_backward(lm *model, const mat *hv, const int *tgt, int rows,
 		** FP32 add, one 268 MB pass fewer); added here when it is off
 		** and before the FP32 steps when it does not apply.
 		*/
-		bias_pending = zc > 0.0 ? 0 : gpu_ce_bias_fused();
+		bias_pending = gpu_ce_bias_fused();
 		if (!bias_pending)
 			head_bias_add(model, delta, rows);
 	}
@@ -785,6 +785,26 @@ static int ce_rows_backward(lm *model, const mat *hv, const int *tgt, int rows,
 		ann_real *dp = mat_compute_ptr(delta);
 
 		ce_sum = -1.0;
+		rc = dp && dp == delta->d_data
+		    ? gpu_r1b_ce_zloss_bf16(dp, tgt, rows, V, zc,
+		    bias_pending ? model->b_head->data : NULL,
+		    model->db_head->data, mean_ce_out ? &ce_sum : NULL) : -1;
+		if (rc == -2)
+			goto fail;
+		if (rc == 0) {
+			ce_dp = dp;
+			mat_mark_written(delta, dp);
+			g_z_state = 2;
+			g_z_coef = zc;
+			g_z_rows = n_valid;
+			if (mean_ce_out)
+				*mean_ce_out = n_valid > 0 && ce_sum >= 0.0
+				    ? ce_sum * (double)rows / (double)n_valid
+				    : -1.0;
+			goto gemms;
+		}
+		if (bias_pending)
+			head_bias_add(model, delta, rows);
 		rc = dp && dp == delta->d_data
 		    ? gpu_r1b_ce_zloss(dp, tgt, rows, V, zc,
 		    model->db_head->data, mean_ce_out ? &ce_sum : NULL) : -1;
@@ -1151,6 +1171,34 @@ int lm_loss_backward_packed_lens(lm *model, const lm_cache *c, const int *ids,
 	if (B == 1 && (!lens || lens[0] >= T) && !g_loss_mask)
 		return lm_loss_backward(model, c, ids, T, dhidden, mean_ce);
 	rows = B * (T - 1);
+	/*
+	** FP8 requires M % 16 == 0: B*(T-1) (e.g. 2046) misses it and forces
+	** the 100k-vocab head GEMMs back to BF16. Run directly on all B*T rows
+	** with the last position of each sequence masked (tgt = -1): no pack /
+	** unpack pass, and M = B*T (2048) hits the FP8 tensor-core path.
+	*/
+	if (gpu_fp8() && !lens && !g_loss_mask && (rows & 15) != 0
+	    && ((B * T) & 15) == 0 && c->hidden->rows == B * T
+	    && dhidden->rows == B * T) {
+		int all_rows = B * T;
+		const int *pdtgt = gpu_ce_targets_staged_padded(ids, B, T);
+
+		if (pdtgt)
+			return ce_rows_backward(model, c->hidden, pdtgt,
+			    all_rows, dhidden, mean_ce, rows);
+		tgt = malloc((size_t)all_rows * sizeof(int));
+		if (!tgt)
+			return -1;
+		for (b = 0; b < B; b++) {
+			for (t = 0; t < T - 1; t++)
+				tgt[b * T + t] = ids[b * T + t + 1];
+			tgt[b * T + T - 1] = -1;
+		}
+		rc = ce_rows_backward(model, c->hidden, tgt, all_rows, dhidden,
+		    mean_ce, 0);
+		free(tgt);
+		return rc;
+	}
 	rb = (size_t)LM_D_MODEL * sizeof(ann_real);
 	hc = reuse_mat(&g_pack_hc, rows, LM_D_MODEL);
 	dhc = reuse_mat(&g_pack_dhc, rows, LM_D_MODEL);

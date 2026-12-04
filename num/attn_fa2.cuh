@@ -614,7 +614,8 @@ attn_fa2_bwd_wide_kernel(float *dq, float *dk, float *dv, const __nv_bfloat16 *q
 	const int bh = blockIdx.x;
 	const int b = bh / H;
 	const int h = bh % H;
-	const int kt = blockIdx.y;
+	/* Schedule longest causal key tiles (kt = 0) first to hide tail imbalance. */
+	const int kt = (T / FA2_BK - 1) - (int)blockIdx.y;
 	const int k0 = kt * FA2_BK;
 	const int warp = threadIdx.x >> 5;
 	const int lane = threadIdx.x & 31;

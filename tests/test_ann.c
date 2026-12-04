@@ -1855,8 +1855,53 @@ static void test_lm_bench_packed(void)
 #include "r1b_lm.inc"
 #include "r1b_sched.inc"
 
+static void test_train_flops_meter(void)
+{
+	double f_relu;
+	double f_sw;
+	double expected_sw;
+
+	f_relu = lm_train_flops_per_token(1000, 0, 64);
+	f_sw = lm_train_flops_per_token(1000, 1, 64);
+	expected_sw = 6.0 * ((double)LM_N_BLOCKS * (4.0 * LM_D_MODEL * LM_D_MODEL
+	    + 3.0 * LM_D_MODEL * LM_D_FF) + (double)LM_D_MODEL * 1000.0)
+	    + 6.0 * (double)LM_N_BLOCKS * 64.0 * LM_D_MODEL;
+	assert(fabs(f_sw - expected_sw) < 1e-6);
+	/* SwiGLU adds 6 * L * D * FF FLOPs/tok over 2-matrix ReLU FFN. */
+	assert(fabs((f_sw - f_relu)
+	    - 6.0 * (double)LM_N_BLOCKS * LM_D_MODEL * LM_D_FF) < 1e-6);
+	/* Head term is 6 * D * V. */
+	assert(fabs((lm_train_flops_per_token(2000, 1, 64) - f_sw)
+	    - 6.0 * (double)LM_D_MODEL * 1000.0) < 1e-6);
+}
+
+static void test_ffn_cache_alias_init(void)
+{
+	ffn *f;
+	ffn_cache *c;
+	mat *x;
+	mat *y;
+	int i;
+
+	f = ffn_create();
+	x = mat_create(4, LM_D_MODEL);
+	y = mat_create(4, LM_D_MODEL);
+	assert(f && x && y);
+	for (i = 0; i < 8; i++) {
+		c = ffn_cache_create(4);
+		assert(c && c->x_in_alias == 0);
+		assert(ffn_forward_cache_res(y, x, f, c, NULL) == 0);
+		assert(c->x_in_alias == 1);
+		ffn_cache_free(&c);
+	}
+	mat_free(&y);
+	mat_free(&x);
+	ffn_free(&f);
+}
+
 int main(void)
 {
+	test_ffn_cache_alias_init();
 	test_mse_known();
 	test_forward_shape();
 	test_create_free_cycle();
@@ -1935,6 +1980,7 @@ int main(void)
 		lm_free(&m);
 	}
 	test_lm_bench_packed();
+	test_train_flops_meter();
 	test_r1b_rms();
 	test_r1b_swiglu();
 	test_r1b_rope();

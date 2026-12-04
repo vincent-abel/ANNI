@@ -26,22 +26,48 @@
 #include "lm_train.h"
 #include "mat.h"
 
+static int g_dbg_vocab;
+static int g_dbg_swiglu;
+static int g_dbg_window;
+
+/*
+** Train FLOPs per token: 6 per weight of the blocks (4 D^2 + (2 or 3) D FF)
+** and head (D V), plus 6 L T D for causal attention. ANN_TF_LEGACY=1 returns
+** the old 6 * L * (12 D^2 + 2 D FF) figure for legacy log parsers.
+*/
+double lm_train_flops_per_token(int vocab, int swiglu, int window)
+{
+	const char *leg = getenv("ANN_TF_LEGACY");
+	double blk;
+	double head;
+	double attn;
+
+	if (leg && leg[0] == '1')
+		return 6.0 * (double)LM_N_BLOCKS
+		    * (12.0 * (double)LM_D_MODEL * (double)LM_D_MODEL
+		    + 2.0 * (double)LM_D_MODEL * (double)LM_D_FF);
+	blk = 4.0 * (double)LM_D_MODEL * (double)LM_D_MODEL
+	    + (swiglu ? 3.0 : 2.0) * (double)LM_D_MODEL * (double)LM_D_FF;
+	head = vocab > 0 ? (double)LM_D_MODEL * (double)vocab : 0.0;
+	attn = window > 0
+	    ? 6.0 * (double)LM_N_BLOCKS * (double)window * (double)LM_D_MODEL
+	    : 0.0;
+	return 6.0 * ((double)LM_N_BLOCKS * blk + head) + attn;
+}
+
 /* E10: tokens/sec, rough TFLOP/s, VRAM used (MB). */
 static void fill_throughput(train_progress *tp, long tokens_done, double elapsed)
 {
 	size_t fr;
 	size_t tot;
-	long params;
 
 	tp->tok_sec = -1.0;
 	tp->tflops_est = -1.0;
 	tp->vram_used_mb = -1.0;
 	if (tokens_done > 0 && elapsed > 0.0) {
 		tp->tok_sec = (double)tokens_done / elapsed;
-		params = (long)LM_N_BLOCKS
-		    * (12L * LM_D_MODEL * LM_D_MODEL
-		    + 2L * LM_D_MODEL * LM_D_FF);
-		tp->tflops_est = 6.0 * (double)params * tp->tok_sec / 1e12;
+		tp->tflops_est = lm_train_flops_per_token(g_dbg_vocab,
+		    g_dbg_swiglu, g_dbg_window) * tp->tok_sec / 1e12;
 	}
 	fr = 0;
 	tot = 0;
@@ -482,11 +508,8 @@ static void dbg_progress(int ep, int epochs, int done, int total,
 			tok_sec = interval_ts > 0.0
 			    ? interval_ts
 			    : (double)tokens_done / elapsed;
-			/* Rough decoder train FLOPs ~ 6 * N_params * tokens. */
-			tflops = 6.0 * (double)(LM_N_BLOCKS
-			    * (12L * LM_D_MODEL * LM_D_MODEL
-			    + 2L * LM_D_MODEL * LM_D_FF))
-			    * tok_sec / 1e12;
+			tflops = lm_train_flops_per_token(g_dbg_vocab,
+			    g_dbg_swiglu, g_dbg_window) * tok_sec / 1e12;
 		}
 	}
 	dbg_fmt_eta(eta_buf, sizeof(eta_buf), eta);
@@ -1082,10 +1105,24 @@ static double nll_windows_seq(const lm *model, const text_dataset *ds,
 		    &n) != 0)
 			return -1.0;
 		v = lm_nll(model, ids, n);
+		if (v < 0.0 || !isfinite(v))
+			return -1.0;
 		sum += v;
 		sq += v * v;
 	}
 	return probe_stats(sum, sq, lim, se);
+}
+
+static int probe_batch_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("ANN_PROBE_BATCH");
+
+		on = (e && e[0] == '0') ? 0 : 1;
+	}
+	return on;
 }
 
 /*
@@ -1095,10 +1132,9 @@ static double nll_windows_seq(const lm *model, const text_dataset *ds,
 ** head GEMM in the training precision). ANN_PROBE_BATCH=0 restores the
 ** per-window path; a short tail and any unsupported case use lm_nll.
 */
-static double probe_windows(lm *model, const text_dataset *ds,
+static double probe_windows_packed(lm *model, const text_dataset *ds,
 	int max_windows, pack_ctx *pk, double *se)
 {
-	static int on = -1;
 	int ids[LM_MAX_CTX];
 	int *buf;
 	double wn[256];
@@ -1113,32 +1149,27 @@ static double probe_windows(lm *model, const text_dataset *ds,
 	int B;
 	int done;
 
-	if (on < 0) {
-		const char *e = getenv("ANN_PROBE_BATCH");
-
-		on = (e && e[0] == '0') ? 0 : 1;
-	}
 	nw = text_dataset_n_windows(ds);
-	if (!on || !pk || !model || nw <= 0 || ds->window != pk->T
+	if (!probe_batch_on() || !pk || !model || nw <= 0 || ds->window != pk->T
 	    || pk->Bmax < 2 || pk->Bmax > 256)
-		return nll_windows_seq(model, ds, max_windows, se);
+		return -1.0;
 	lim = nw;
 	if (max_windows > 0 && max_windows < lim)
 		lim = max_windows;
 	B = pk->Bmax;
 	if (lim < B)
-		return nll_windows_seq(model, ds, max_windows, se);
+		return -1.0;
 	/* One live packed slot only (see pack_run). */
 	if (pk->slot[1].B)
 		pack_slot_free(&pk->slot[1]);
 	if (pack_slot_get(&pk->slot[0], B, pk->T) != 0)
-		return nll_windows_seq(model, ds, max_windows, se);
+		return -1.0;
 	buf = pk->ids_next;	/* pinned (B*T) staging; the prefetch is idle here */
 	if (pk->next_bb > 0) {
 		/* A prefetched batch is waiting in ids_next: do not clobber. */
 		buf = malloc((size_t)B * (size_t)pk->T * sizeof(int));
 		if (!buf)
-			return nll_windows_seq(model, ds, max_windows, se);
+			return -1.0;
 	}
 	sum = 0.0;
 	sq = 0.0;
@@ -1153,6 +1184,8 @@ static double probe_windows(lm *model, const text_dataset *ds,
 		if (lm_nll_packed(model, pk->slot[0].c, buf, B, pk->T, wn) != 0)
 			goto bail;
 		for (j = 0; j < B; j++) {
+			if (wn[j] < 0.0 || !isfinite(wn[j]))
+				goto bail;
 			sum += wn[j];
 			sq += wn[j] * wn[j];
 		}
@@ -1163,6 +1196,8 @@ static double probe_windows(lm *model, const text_dataset *ds,
 		    &n) != 0)
 			goto bail;
 		v = lm_nll(model, ids, n);
+		if (v < 0.0 || !isfinite(v))
+			goto bail;
 		sum += v;
 		sq += v * v;
 	}
@@ -1175,6 +1210,17 @@ bail:
 	if (buf != pk->ids_next)
 		free(buf);
 	lm_graph_invalidate();
+	return -1.0;
+}
+
+static double probe_windows(lm *model, const text_dataset *ds,
+	int max_windows, pack_ctx *pk, double *se)
+{
+	double v;
+
+	v = probe_windows_packed(model, ds, max_windows, pk, se);
+	if (v >= 0.0)
+		return v;
 	return nll_windows_seq(model, ds, max_windows, se);
 }
 
@@ -1194,7 +1240,11 @@ static double train_eval_report(lm *model, const text_dataset *val, int k,
 	int len;
 
 	v = probe_windows(model, val, k, pk, &se);
-	if (v < 0.0 || g_progress_fn)
+	if (v < 0.0) {
+		fprintf(stderr, "eval at %ld tokens: probe failed\n", at);
+		return v;
+	}
+	if (g_progress_fn)
 		return v;
 	nw = text_dataset_n_windows(val);
 	len = snprintf(msg, sizeof(msg), "eval at %ld tokens: val NLL %.4f "
@@ -1220,22 +1270,38 @@ static double nll_windows_se(const lm *model, const text_dataset *ds,
 	int max_windows, double *se)
 {
 	pack_ctx tmp;
+	size_t fr;
+	size_t tot;
 	double v;
 	int nw;
 	int lim;
 	int b;
+	int ab;
 
 	if (!model || !ds)
 		return -1.0;
 	nw = text_dataset_n_windows(ds);
 	lim = (max_windows > 0 && max_windows < nw) ? max_windows : nw;
-	b = lim < PROBE_B ? lim : PROBE_B;
-	if (b < 2 || ds->window < 2 || ds->window > LM_MAX_CTX
-	    || pack_ctx_init_once(&tmp, b, ds->window) != 0)
-		return nll_windows_seq(model, ds, max_windows, se);
-	v = probe_windows((lm *)model, ds, max_windows, &tmp, se);
-	pack_ctx_free(&tmp);
-	return v;
+	if (probe_batch_on() && lim >= 2 && ds->window >= 2
+	    && ds->window <= LM_MAX_CTX) {
+		b = lim < PROBE_B ? lim : PROBE_B;
+		if (gpu_available() && gpu_mem_info(&fr, &tot) == 0) {
+			ab = lm_batch_auto(ds->window, model->vocab_size, fr,
+			    0.50, b, 2);
+			if (ab >= 2 && ab < b)
+				b = ab;
+		}
+		for (; b >= 2; b /= 2) {
+			if (pack_ctx_init_once(&tmp, b, ds->window) != 0)
+				continue;
+			v = probe_windows_packed((lm *)model, ds, max_windows,
+			    &tmp, se);
+			pack_ctx_free(&tmp);
+			if (v >= 0.0)
+				return v;
+		}
+	}
+	return nll_windows_seq(model, ds, max_windows, se);
 }
 
 double lm_nll_windows(const lm *model, const text_dataset *ds, int max_windows)
@@ -1351,6 +1417,9 @@ int lm_eval_run(const char *model_path, const char *const *data, int n_data,
 	int rc;
 	int i;
 	int emitted;
+	int prev_flash;
+	int prev_prec;
+	int prev_sync;
 
 	if (!model_path || !data || n_data <= 0)
 		return -1;
@@ -1371,6 +1440,17 @@ int lm_eval_run(const char *model_path, const char *const *data, int n_data,
 			lm_free(&model);
 			return -1;
 		}
+	}
+	lm_weights_to_device(model);
+	prev_flash = attn_flash_enabled();
+	prev_prec = gpu_compute_prec();
+	prev_sync = gpu_sync_mode();
+	if (gpu_available()) {
+		/* Match lm train's held-out probe: BF16 + batch sync + FA2. */
+		gpu_set_compute_prec(GPU_PREC_BF16);
+		gpu_set_sync_mode(GPU_SYNC_BATCH);
+		if (window > 256)
+			attn_set_flash(1);
 	}
 	if (js) {
 		fputs("{\"model\": ", js);
@@ -1414,6 +1494,12 @@ int lm_eval_run(const char *model_path, const char *const *data, int n_data,
 		fputs("]}\n", js);
 		fclose(js);
 	}
+	if (gpu_available()) {
+		gpu_device_sync();
+		gpu_set_sync_mode(prev_sync);
+		gpu_set_compute_prec(prev_prec);
+	}
+	attn_set_flash(prev_flash);
 	lm_free(&model);
 	return rc;
 }
@@ -1717,6 +1803,10 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 	    * (long)ds->window);
 	g_budget_hit = 0;
 	g_dbg_lr = 0.0;
+	g_dbg_vocab = model->vocab_size;
+	g_dbg_swiglu = (model->tr && model->tr->n_blocks > 0
+	    && model->tr->blocks[0].ffn->swiglu) ? 1 : 0;
+	g_dbg_window = ds->window;
 	mat_try_pin(model->dw_head);
 	lm_weights_to_device(model);	/* G1: twins in sync for the whole run */
 	lm_adam_invalidate(opt);	/* A1: re-read weights into d_param once */
@@ -2277,6 +2367,7 @@ double lm_nll_stream(const lm *model, text_stream *st, int max_windows)
 	int cnt;
 	int r;
 	double sum;
+	double v;
 
 	if (!model || !st || text_stream_rewind(st) != 0)
 		return -1.0;
@@ -2284,7 +2375,10 @@ double lm_nll_stream(const lm *model, text_stream *st, int max_windows)
 	cnt = 0;
 	while ((max_windows <= 0 || cnt < max_windows)
 	    && (r = text_stream_next(st, ids, &n)) == 1) {
-		sum += lm_nll(model, ids, n);
+		v = lm_nll(model, ids, n);
+		if (v < 0.0 || !isfinite(v))
+			return -1.0;
+		sum += v;
 		cnt++;
 	}
 	if (cnt == 0)

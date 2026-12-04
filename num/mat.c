@@ -139,9 +139,17 @@ int mat_to_host(mat *m)
 	aliased = (m->on_device == MAT_DEV_ALIASED);
 	if (mat_alloc_host(m) != 0)
 		return -1;
-	n = (size_t)m->rows * (size_t)m->cols * sizeof(ann_real);
-	if (gpu_memcpy_d2h(m->data, m->d_data, n) != 0)
-		return -1;
+	{
+		size_t ne = (size_t)m->rows * (size_t)m->cols;
+		int rc = aliased ? gpu_adam_pull_bf16_wt(m->data, m->d_data, ne)
+		    : 1;
+
+		if (rc < 0)
+			return -1;
+		n = ne * sizeof(ann_real);
+		if (rc > 0 && gpu_memcpy_d2h(m->data, m->d_data, n) != 0)
+			return -1;
+	}
 	/* Preserve Adam flat-buffer alias; otherwise host is authoritative. */
 	m->on_device = aliased ? MAT_DEV_ALIASED : MAT_DEV_HOST;
 	return 0;
@@ -173,9 +181,17 @@ int mat_pull_host(mat *m)
 	aliased = (m->on_device == MAT_DEV_ALIASED);
 	if (mat_alloc_host(m) != 0)
 		return -1;
-	n = (size_t)m->rows * (size_t)m->cols * sizeof(ann_real);
-	if (gpu_memcpy_d2h(m->data, m->d_data, n) != 0)
-		return -1;
+	{
+		size_t ne = (size_t)m->rows * (size_t)m->cols;
+		int rc = aliased ? gpu_adam_pull_bf16_wt(m->data, m->d_data, ne)
+		    : 1;
+
+		if (rc < 0)
+			return -1;
+		n = ne * sizeof(ann_real);
+		if (rc > 0 && gpu_memcpy_d2h(m->data, m->d_data, n) != 0)
+			return -1;
+	}
 	m->on_device = aliased ? MAT_DEV_ALIASED : MAT_DEV_SYNCED;
 	return 0;
 }

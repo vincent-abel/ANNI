@@ -71,7 +71,8 @@ __global__ static void rms_fwd_kernel(ann_real *y, const ann_real *x,
 template <int NV>
 __global__ static void rms_fwd_warp_kernel(ann_real *y, const ann_real *x,
 	const ann_real *gamma, ann_real *x_hat, ann_real *inv_out, int d,
-	ann_real eps, __nv_bfloat16 *y16, int rows)
+	ann_real eps, __nv_bfloat16 *y16, __nv_fp8_storage_t *y8,
+	const float *scale8, float *amax8, int rows)
 {
 	int lane = threadIdx.x & 31;
 	int row = blockIdx.x * LNF_WARPS + (threadIdx.x >> 5);
@@ -80,6 +81,8 @@ __global__ static void rms_fwd_warp_kernel(ann_real *y, const ann_real *x,
 	float4 v[NV];
 	float ss = 0.0f;
 	float inv;
+	float amax = 0.0f;
+	float inv_s = 1.0f;
 	int i;
 
 	if (row >= rows)
@@ -96,6 +99,10 @@ __global__ static void rms_fwd_warp_kernel(ann_real *y, const ann_real *x,
 	}
 	ss = lnf_warp_sum(ss) / (float)d;
 	inv = 1.0f / sqrtf(ss + eps);
+	if (y8 && scale8) {
+		float s = scale8[0];
+		inv_s = (s > 0.f) ? (1.f / s) : 0.f;
+	}
 	for (i = 0; i < NV; i++) {
 		int j = lane + 32 * i;
 
@@ -125,7 +132,26 @@ __global__ static void rms_fwd_warp_kernel(ann_real *y, const ann_real *x,
 			} else {
 				((float4 *)y)[off + j] = o;
 			}
+			if (y8) {
+				float2 lo = make_float2(o.x * inv_s, o.y * inv_s);
+				float2 hi = make_float2(o.z * inv_s, o.w * inv_s);
+				uint16_t p0 = __nv_cvt_float2_to_fp8x2(lo,
+				    __NV_SATFINITE, __NV_E4M3);
+				uint16_t p1 = __nv_cvt_float2_to_fp8x2(hi,
+				    __NV_SATFINITE, __NV_E4M3);
+
+				amax = fmaxf(amax, fmaxf(fmaxf(fabsf(o.x),
+				    fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w))));
+				((uint32_t *)y8)[off + j] = (uint32_t)p0
+				    | ((uint32_t)p1 << 16);
+			}
 		}
+	}
+	if (y8 && amax8) {
+		for (int mask = 16; mask > 0; mask >>= 1)
+			amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+		if (lane == 0 && amax > 0.f)
+			atomicMax((int *)amax8, __float_as_int(amax));
 	}
 	if (lane == 0 && inv_out)
 		inv_out[row] = inv;
@@ -278,13 +304,14 @@ __global__ static void __launch_bounds__(LNF_WARPS * 32, LNF_BWD_MINB) rms_bwd_w
 
 static void rms_fwd_fast_launch(ann_real *y, const ann_real *x,
 	const ann_real *gamma, ann_real *x_hat, ann_real *inv, int T, int d,
-	ann_real eps, __nv_bfloat16 *y16)
+	ann_real eps, __nv_bfloat16 *y16, __nv_fp8_storage_t *y8,
+	const float *scale8, float *amax8)
 {
 	int nv = (d / 4 + 31) / 32;
 	int grid = (T + LNF_WARPS - 1) / LNF_WARPS;
 
 	LNF_DISPATCH(nv, rms_fwd_warp_kernel, grid, y, x, gamma, x_hat, inv, d,
-	    eps, y16, T);
+	    eps, y16, y8, scale8, amax8, T);
 }
 
 static void rms_bwd_fast_launch(ann_real *dx, const ann_real *dy,
@@ -357,12 +384,12 @@ static int gpu_rms_forward_locked(ann_real *y, const ann_real *x,
 		    && fp8_hot_prepare(T * d, ry.dev, &y8, &sc8, &am8) == 0)
 			hot = 1;
 #endif
-		if (!y8 && ln_fast_ok(d, ry.dev, rx.dev, rg.dev, NULL,
+		if (ln_fast_ok(d, ry.dev, rx.dev, rg.dev, NULL,
 		    x_hat ? (void *)rh.dev : (void *)y16)
 		    && (!x_hat || !y16 || ((size_t)y16 & 15) == 0))
 			rms_fwd_fast_launch(ry.dev, rx.dev, rg.dev,
 			    x_hat ? rh.dev : NULL, inv_rms ? ri.dev : NULL, T, d,
-			    (ann_real)eps, y16);
+			    (ann_real)eps, y16, y8, sc8, am8);
 		else
 			rms_fwd_kernel<<<T, bs, (size_t)d * sizeof(ann_real), g_st>>>(
 			    ry.dev, rx.dev, rg.dev, x_hat ? rh.dev : NULL,

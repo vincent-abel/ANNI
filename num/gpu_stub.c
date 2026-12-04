@@ -311,6 +311,11 @@ void gpu_set_compute_prec(int prec)
 	(void)prec;
 }
 
+int gpu_compute_prec(void)
+{
+	return GPU_PREC_FP32;
+}
+
 void gpu_set_fp8(int on)
 {
 	(void)on;
@@ -322,6 +327,11 @@ int gpu_fp8(void)
 }
 
 void gpu_set_fp8_dgrad(int on)
+{
+	(void)on;
+}
+
+void gpu_set_fp8_wgrad(int on)
 {
 	(void)on;
 }
@@ -480,6 +490,15 @@ int gpu_adam_seed_bf16_flat(void *bf16, const ann_real *fp32, int n)
 	(void)fp32;
 	(void)n;
 	return -1;
+}
+
+int gpu_adam_pull_bf16_wt(ann_real *host_dst, const ann_real *dev_ptr,
+	size_t n)
+{
+	(void)host_dst;
+	(void)dev_ptr;
+	(void)n;
+	return 1;
 }
 
 void gpu_adam_set_weight_decay(double wd)
@@ -776,6 +795,14 @@ void gpu_ids_unstage(void)
 }
 
 const int *gpu_ce_targets_staged(const int *ids, int B, int T)
+{
+	(void)ids;
+	(void)B;
+	(void)T;
+	return NULL;
+}
+
+const int *gpu_ce_targets_staged_padded(const int *ids, int B, int T)
 {
 	(void)ids;
 	(void)B;

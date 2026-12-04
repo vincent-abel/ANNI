@@ -120,6 +120,8 @@ void	lm_adam_step(lm_adam *opt, double lr);
 void	lm_adam_step_scaled(lm_adam *opt, double lr, double grad_scale);
 /* Force the next step to re-read weights (call after host rewrites them). */
 void	lm_adam_invalidate(lm_adam *opt);
+/* Allocate and alias the optimizer's device flats before the next step. */
+int	lm_adam_to_device(lm_adam *opt);
 /*
 ** Pull device-resident m/v into slots and make host weights current
 ** (call before checkpoint save).

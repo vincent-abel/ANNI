@@ -30,12 +30,14 @@ __global__ static void r1b_adam_sr_kernel(ann_real *param,
 	g = grad[i];
 	mm = m[i];
 	vv = v[i];
-	p = adam_bf16_elem(param[i], &g, &mm, &vv, lr, beta1, beta2, eps, bc1,
-	    bc2, gscale, wd);
+	p = param ? param[i] : __bfloat162float(((__nv_bfloat16 *)param_bf16)[i]);
+	p = adam_bf16_elem(p, &g, &mm, &vv, lr, beta1, beta2, eps, bc1, bc2,
+	    gscale, wd);
 	p = r1b_bf16_sr(p, r1b_sr_hash(seed, t, (unsigned)(base + i)));
 	m[i] = mm;
 	v[i] = vv;
-	param[i] = p;
+	if (param)
+		param[i] = p;
 	/*
 	** p holds a BF16 value: its top half is the BF16 twin, exactly. A NaN
 	** whose payload is only in the low half would truncate to Inf.
@@ -54,7 +56,7 @@ extern "C" int gpu_r1b_adam_step_sr(ann_real *d_p, void *d_p_bf16,
 	double bc1;
 	double bc2;
 
-	if (!d_p || !d_p_bf16 || !d_g || !d_m || !d_v || n <= 0 || lr <= 0.0
+	if (!d_p_bf16 || !d_g || !d_m || !d_v || n <= 0 || lr <= 0.0
 	    || t < 1 || !gpu_available())
 		return -1;
 	bc1 = 1.0 - pow(beta1, (double)t);
@@ -188,13 +190,14 @@ __global__ static void r1b_muon_update_kernel(ann_real *w,
 	for (k = blockIdx.x * blockDim.x + threadIdx.x; k < n;
 	    k += gridDim.x * blockDim.x) {
 		float o = xf[tr ? (k % cols) * rows + k / cols : k];
-		float p = w[k];
+		float p = w ? w[k] : __bfloat162float(wb[k]);
 
 		p = p - lrs * o - lrwd * p;
 		if (sr)
 			p = r1b_bf16_sr(p, r1b_sr_hash(seed, t,
 			    (unsigned)(base + k)));
-		w[k] = p;
+		if (w)
+			w[k] = p;
 		wb[k] = __float2bfloat16(p);
 		g[k] = 0.0f;
 	}
@@ -277,7 +280,7 @@ extern "C" int gpu_r1b_muon_step(ann_real *d_w, void *d_w_bf16,
 	int nb;
 	float lrs;
 
-	if (!d_w || !d_w_bf16 || !d_g || !d_m || !ws || rows <= 0 || cols <= 0
+	if ((!d_w && !bf16_master) || !d_w_bf16 || !d_g || !d_m || !ws || rows <= 0 || cols <= 0
 	    || n > max_rc || s > max_s || lr <= 0.0 || !gpu_available()
 	    || cublas_ensure() != 0)
 		return -1;

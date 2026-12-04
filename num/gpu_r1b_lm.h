@@ -31,6 +31,10 @@ int	gpu_r1b_rms_forward_fp32(ann_real *y, const ann_real *x,
 */
 int	gpu_r1b_ce_zloss(ann_real *logits, const int *tgt, int rows, int V,
 	    double coef, ann_real *db_host, double *mean_ce);
+/* Fused BF16 batch-mode z-loss head (bias, online softmax, db, in-place BF16 delta). */
+int	gpu_r1b_ce_zloss_bf16(ann_real *logits, const int *tgt, int rows,
+	    int V, double coef, const ann_real *bias, ann_real *db_host,
+	    double *mean_ce);
 /* Sum of lse^2 of the last gpu_r1b_ce_zloss (waits for the stream). */
 int	gpu_r1b_z_fetch_sum(double *z_sum);
 

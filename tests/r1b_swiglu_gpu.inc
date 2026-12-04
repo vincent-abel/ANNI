@@ -169,6 +169,9 @@ static void r1b_swg_module(int prec, double tol)
 	gpu_device_sync();
 	gpu_set_sync_mode(GPU_SYNC_EAGER);
 	assert(gpu_swiglu_launches() - l0 == 2);
+	/* Batch BF16 SwiGLU leaves hidden as BF16-only (W2 reads the twin). */
+	if (prec == GPU_PREC_BF16)
+		assert(gpu_act_bf16_only(c->hidden));
 	assert(mat_pull_host(out) == 0 && mat_pull_host(dx) == 0
 	    && mat_pull_host(f->dw1) == 0 && mat_pull_host(f->dw2) == 0);
 	e[0] = r1b_swg_rel(out->data, y, (size_t)n * D);

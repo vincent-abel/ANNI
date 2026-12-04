@@ -255,6 +255,207 @@ static double r1b_gpu_row_spread(int rope)
 	return d;
 }
 
+/* Fused BF16 z-loss head at V > 16384 (large vocab, online softmax + in-place BF16 delta). */
+static void r1b_gpu_zloss_large_v(void)
+{
+	const int V = 20000;
+	static int ids[B * T];
+	lm *m = lm_create_vocab(V);
+	lm_cache *c = lm_cache_create_packed(B, T);
+	mat *dh = mat_create(B * T, LM_D_MODEL);
+	double ce = -1.0;
+	double z;
+
+	assert(m && c && dh);
+	gpu_set_compute_prec(GPU_PREC_BF16);
+	gpu_set_sync_mode(GPU_SYNC_BATCH);
+	lm_weights_to_device(m);
+	lm_set_z_loss(R1B_ZC);
+	lm_adam_zero_grad(m);
+	vec_zero(m->db_head);
+	fill_ids(ids, 5555u);
+	assert(lm_forward_cache_packed(m, ids, B, T, c) == 0);
+	assert(lm_loss_backward_packed(m, c, ids, B, T, dh, &ce) == 0);
+	assert(lm_backward_packed(m, dh, c) == 0);
+	z = lm_z_loss_last();
+	gpu_device_sync();
+	printf("  r1b lm large-V BF16 z-loss (V=%d): CE %.4f z %.4f\n", V, ce, z);
+	assert(ce > 0.0 && isfinite(ce) && z > 0.0 && isfinite(z));
+	lm_set_z_loss(0.0);
+	gpu_set_sync_mode(GPU_SYNC_EAGER);
+	mat_free(&dh);
+	lm_cache_free(&c);
+	lm_free(&m);
+}
+
+/*
+** Modern recipe (--arch modern, z-loss, Muon, BF16 masters) with CUDA graphs
+** at head size 128, T = 384 (FA2 path; B*T % 16 == 0 and B*(T-1) % 16 != 0
+** so FP8 takes padded targets), and V = 20000 (b_head > 64 KB): capture must
+** succeed without fallback and replays must match plain training in BF16 and
+** FP8 across optimizer steps.
+*/
+#define R1B_MG_B	2
+#define R1B_MG_T	384
+#define R1B_MG_V	20000
+#define R1B_MG_STEPS	2
+#define R1B_MG_MB	3
+#define R1B_MG_NV	5
+
+typedef struct {
+	double	ce[R1B_MG_STEPS * R1B_MG_MB];
+	double	z[R1B_MG_STEPS * R1B_MG_MB];
+	float	*g[R1B_MG_NV];
+	int	n[R1B_MG_NV];
+} r1b_mg_run;
+
+static void r1b_mg_fill_ids(int *ids, int n, int V, unsigned seed)
+{
+	unsigned x = seed;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		x = x * 1664525u + 1013904223u;
+		ids[i] = (int)((x >> 8) % (unsigned)V);
+	}
+}
+
+static void r1b_mg_pass(int prec, int graphs, r1b_mg_run *out)
+{
+	static int ids[R1B_MG_B * R1B_MG_T];
+	lm *m;
+	lm_adam *opt;
+	lm_cache *c;
+	mat *dh;
+	float *src[R1B_MG_NV];
+	int s;
+	int a;
+	int i;
+
+	srand(777);
+	m = lm_create_vocab(R1B_MG_V);
+	assert(m && m->ln_f);
+	opt = lm_adam_create(m);
+	assert(opt);
+	lm_adam_set_muon(opt, 1);
+	lm_adam_set_bf16_master(opt, 1);
+	c = lm_cache_create_packed(R1B_MG_B, R1B_MG_T);
+	dh = mat_create(R1B_MG_B * R1B_MG_T, LM_D_MODEL);
+	assert(c && dh);
+	gpu_set_compute_prec(prec == PREC_FP8 ? GPU_PREC_BF16 : prec);
+	gpu_set_fp8(prec == PREC_FP8 ? 1 : 0);
+	gpu_set_sync_mode(GPU_SYNC_BATCH);
+	lm_weights_to_device(m);
+	lm_set_z_loss(1e-4);
+	lm_graph_enable(graphs);
+	for (s = 0; s < R1B_MG_STEPS; s++) {
+		lm_adam_zero_grad(m);
+		vec_zero(m->db_head);
+		for (a = 0; a < R1B_MG_MB; a++) {
+			int idx = s * R1B_MG_MB + a;
+
+			out->ce[idx] = -1.0;
+			r1b_mg_fill_ids(ids, R1B_MG_B * R1B_MG_T, R1B_MG_V,
+			    8100u + 100u * (unsigned)s + 7u * (unsigned)a);
+			assert(lm_graph_step(m, c, dh, ids, R1B_MG_B, R1B_MG_T,
+			    &out->ce[idx]) == 0);
+			out->z[idx] = lm_z_loss_last();
+			assert(out->ce[idx] > 0.0 && isfinite(out->ce[idx]));
+			assert(out->z[idx] > 0.0 && isfinite(out->z[idx]));
+		}
+		gpu_device_sync();
+		if (s + 1 < R1B_MG_STEPS)
+			lm_adam_step_scaled(opt, 1e-3,
+			    1.0 / (double)(R1B_MG_MB * R1B_MG_B
+			    * (R1B_MG_T - 1)));
+	}
+	assert(mat_pull_host(m->dw_head) == 0);
+	assert(mat_pull_host(m->tr->blocks[0].attn->dwq) == 0);
+	src[0] = m->dw_head->data;
+	out->n[0] = m->dw_head->rows * m->dw_head->cols;
+	src[1] = m->db_head->data;
+	out->n[1] = m->db_head->n;
+	src[2] = m->ln_f->dgamma->data;
+	out->n[2] = LM_D_MODEL;
+	src[3] = m->tr->blocks[m->tr->n_blocks - 1].ffn->db2->data;
+	out->n[3] = LM_D_MODEL;
+	src[4] = m->tr->blocks[0].attn->dwq->data;
+	out->n[4] = m->tr->blocks[0].attn->dwq->rows
+	    * m->tr->blocks[0].attn->dwq->cols;
+	for (i = 0; i < R1B_MG_NV; i++) {
+		out->g[i] = malloc((size_t)out->n[i] * sizeof(float));
+		assert(out->g[i]);
+		memcpy(out->g[i], src[i], (size_t)out->n[i] * sizeof(float));
+	}
+	if (graphs) {
+		long reps = lm_graph_replays();
+
+		printf("  r1b modern graphs (%s): replays %ld\n",
+		    prec == PREC_FP8 ? "fp8" : "bf16", reps);
+		/* Fail if capture fell back to uncaptured execution. */
+		assert(reps == R1B_MG_STEPS * (R1B_MG_MB - 1));
+	}
+	lm_graph_enable(0);
+	lm_set_z_loss(0.0);
+	gpu_set_fp8(0);
+	gpu_set_sync_mode(GPU_SYNC_EAGER);
+	mat_free(&dh);
+	lm_cache_free(&c);
+	lm_adam_free(&opt);
+	lm_free(&m);
+}
+
+static void r1b_mg_check(const char *tag, int prec, double loss_tol,
+	double grad_tol)
+{
+	r1b_mg_run plain;
+	r1b_mg_run graphed;
+	double lw = 0.0;
+	double gw = 0.0;
+	int i;
+
+	r1b_mg_pass(prec, 0, &plain);
+	r1b_mg_pass(prec, 1, &graphed);
+	for (i = 0; i < R1B_MG_STEPS * R1B_MG_MB; i++) {
+		if (fabs(plain.ce[i] - graphed.ce[i]) > lw)
+			lw = fabs(plain.ce[i] - graphed.ce[i]);
+		if (fabs(plain.z[i] - graphed.z[i]) > lw)
+			lw = fabs(plain.z[i] - graphed.z[i]);
+	}
+	for (i = 0; i < R1B_MG_NV; i++) {
+		double d = max_rel_diff(plain.g[i], graphed.g[i], plain.n[i]);
+
+		if (d > gw)
+			gw = d;
+		free(plain.g[i]);
+		free(graphed.g[i]);
+	}
+	printf("  r1b modern graphs %s: worst loss gap %.2e, grad rel err %.2e\n",
+	    tag, lw, gw);
+	assert(lw <= loss_tol);
+	assert(gw <= grad_tol);
+}
+
+static void r1b_gpu_modern_graphs(void)
+{
+	lm_shape prev_shape = lm_shape_cur;
+	int prev_flash = g_flash;
+	lm_arch a;
+
+	lm_shape_cur.d_model = 256;
+	lm_shape_cur.n_heads = 2;	/* d_head = 128 */
+	lm_shape_cur.d_ff = 512;
+	lm_shape_cur.n_blocks = 2;
+	lm_arch_modern(&a);
+	lm_arch_force(&a);
+	attn_set_flash(1);
+	r1b_mg_check("bf16", GPU_PREC_BF16, 2e-5, 1e-5);
+	r1b_mg_check("fp8", PREC_FP8, 2e-4, 1e-4);
+	r1b_gpu_arch(0, 0);
+	lm_shape_cur = prev_shape;
+	attn_set_flash(prev_flash);
+}
+
 static void test_r1b_lm_gpu(void)
 {
 	r1b_run plain;
@@ -269,6 +470,8 @@ static void test_r1b_lm_gpu(void)
 	r1b_gpu_pass(GPU_PREC_FP32, 0, &plain);
 	r1b_gpu_pass(GPU_PREC_FP32, 1, &other);
 	r1b_gpu_diff("fp32 graphs vs plain", &plain, &other, 2e-5, 1e-5);
+	r1b_gpu_pass(GPU_PREC_BF16, 0, &other);
+	r1b_gpu_diff("bf16 plain vs fp32", &plain, &other, 2e-3, 0.1);
 	r1b_gpu_pass(GPU_PREC_BF16, 1, &other);
 	r1b_gpu_diff("bf16 graphs vs fp32", &plain, &other, 2e-3, 0.1);
 	for (i = 0; i < R1B_NV; i++) {
@@ -286,6 +489,12 @@ static void test_r1b_lm_gpu(void)
 		r1b_gpu_pass(GPU_PREC_BF16, 1, &other);
 		r1b_gpu_diff("rms final norm bf16 graphs vs fp32", &plain,
 		    &other, 2e-3, 0.1);
+		r1b_gpu_pass(PREC_FP8, 0, &other);
+		r1b_gpu_diff("rms final norm fp8 z-loss vs fp32", &plain,
+		    &other, 3e-2, 0.6);
+		r1b_gpu_pass(PREC_FP8, 1, &other);
+		r1b_gpu_diff("rms final norm fp8 graphs vs fp32", &plain,
+		    &other, 3e-2, 0.6);
 		for (i = 0; i < R1B_NV; i++) {
 			free(plain.g[i]);
 		}
@@ -297,4 +506,6 @@ static void test_r1b_lm_gpu(void)
 	    legacy);
 	assert(with_rope == 0.0);
 	assert(legacy > 1e-3);
+	r1b_gpu_zloss_large_v();
+	r1b_gpu_modern_graphs();
 }

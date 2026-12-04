@@ -189,7 +189,7 @@ CUDA_INC :=
 CUDA_LDFLAGS :=
 CUDA_ARCH_FLAG :=
 endif
-CUDA_NVCC_FLAGS=-O2 -I. -Inum -Ilang -Icompat $(CUDA_INC) $(CUDA_ARCH_FLAG) --use_fast_math
+CUDA_NVCC_FLAGS=-O3 -I. -Inum -Ilang -Icompat $(CUDA_INC) $(CUDA_ARCH_FLAG) --use_fast_math
 CUDA_LIBS=$(CUDA_LDFLAGS) -lcudart
 ifeq ($(ANN_CUBLAS),1)
 CUDA_NVCC_FLAGS+=-DANN_CUBLAS

@@ -47,6 +47,20 @@ int gpu_r1b_ce_zloss(ann_real *logits, const int *tgt, int rows, int V,
 	return -1;
 }
 
+int gpu_r1b_ce_zloss_bf16(ann_real *logits, const int *tgt, int rows, int V,
+	double coef, const ann_real *bias, ann_real *db_host, double *mean_ce)
+{
+	(void)logits;
+	(void)tgt;
+	(void)rows;
+	(void)V;
+	(void)coef;
+	(void)bias;
+	(void)db_host;
+	(void)mean_ce;
+	return -1;
+}
+
 int gpu_r1b_z_fetch_sum(double *z_sum)
 {
 	(void)z_sum;

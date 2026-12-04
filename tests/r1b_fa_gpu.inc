@@ -273,6 +273,12 @@ static void test_r1b_fa_gpu(void)
 	r1b_fa_check(1, 192, 3, 128, e128);
 	for (j = 0; j < 5; j++)
 		assert(e128[j] < 2e-2);
+	/* Long context (T=512, 8 key tiles): exercises reversed kt schedule and separate dvec. */
+	r1b_fa_check(1, 512, 2, 128, e128);
+	assert(e128[1] < 1e-3);
+	for (j = 0; j < 5; j++)
+		if (j != 1)
+			assert(e128[j] < 2e-2);
 	/* Timings (informational): the 1B shape, and d 64 with the same D. */
 	r1b_fa_time(1, 1024, 12, 128, ms);
 	r1b_fa_time(1, 1024, 24, 64, ms64);
