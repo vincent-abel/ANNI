@@ -522,7 +522,9 @@ static int gpu_rms_backward_locked(mat *dx, const mat *dy,
 			    (__nv_bfloat16 *)dx16);
 		}
 		if (dx16 && ew_launch_ok() != 0) {
+			pthread_mutex_lock(&g_gemm_mu);
 			grad_twin_forget(dx->d_data);
+			pthread_mutex_unlock(&g_gemm_mu);
 			return -1;
 		}
 	}

@@ -365,12 +365,16 @@ static int gpu_buffers_init(lm_adam *opt)
 			dp = opt->d_param + s->doff;
 			dg = opt->d_grad + s->doff;
 			if (s->w->d_data && s->w->on_device != MAT_DEV_HOST) {
-				if (gpu_memcpy_d2d(dp, s->w->d_data, nb) != 0)
+				if (gpu_memcpy_d2d(dp, s->w->d_data, nb) != 0) {
+					release_gpu(opt);
 					return -1;
+				}
 				mat_device_free(s->w);
 			} else if (s->w->data) {
-				if (gpu_memcpy_h2d(dp, s->w->data, nb) != 0)
+				if (gpu_memcpy_h2d(dp, s->w->data, nb) != 0) {
+					release_gpu(opt);
 					return -1;
+				}
 				mat_device_free(s->w);
 			} else
 				continue;
@@ -382,11 +386,15 @@ static int gpu_buffers_init(lm_adam *opt)
 			** step 1 a pure weight-decay step for every matrix.
 			*/
 			if (s->dw->d_data && s->dw->on_device != MAT_DEV_HOST) {
-				if (gpu_memcpy_d2d(dg, s->dw->d_data, nb) != 0)
+				if (gpu_memcpy_d2d(dg, s->dw->d_data, nb) != 0) {
+					release_gpu(opt);
 					return -1;
+				}
 			} else if (s->dw->data) {
-				if (gpu_memcpy_h2d(dg, s->dw->data, nb) != 0)
+				if (gpu_memcpy_h2d(dg, s->dw->data, nb) != 0) {
+					release_gpu(opt);
 					return -1;
+				}
 			} else
 				(void)gpu_memset(dg, 0, nb);
 			mat_device_free(s->dw);
@@ -615,6 +623,7 @@ static int adam_step_gpu(lm_adam *opt, double lr, double grad_scale)
 	    opt->d_grad, opt->d_m, opt->d_v, opt->n_adam, lr, opt->beta1,
 	    opt->beta2, opt->eps, opt->t, grad_scale) != 0)
 		goto fail;
+	/* Device weights and moments are now updated: do not fall back to CPU. */
 	for (i = 0; opt->muon && i < opt->n_segs; i++) {
 		const lm_adam_seg *s = &opt->segs[i];
 
@@ -624,14 +633,14 @@ static int adam_step_gpu(lm_adam *opt, double lr, double grad_scale)
 		    s->cols, lr, opt->muon_mu, grad_scale, opt->bf16_master,
 		    opt->sr_seed, opt->t, s->doff, opt->d_muon_ws,
 		    opt->muon_max_rc, opt->muon_max_s) != 0)
-			goto fail;
+			goto fail_mutated;
 	}
 	opt->dev_mv = 1;
 	for (i = 0; i < opt->n_segs; i++)
 		if (seg_scatter(opt, &opt->segs[i]) != 0)
-			goto fail;
+			goto fail_mutated;
 	if (gpu_stream_sync() != 0)
-		goto fail;
+		goto fail_mutated;
 	/* adam_kernel zeros d_grad; BF16 flat twins already rewritten in-kernel. */
 	/*
 	** No device-wide sync here. Epoch save pulls host via
@@ -645,6 +654,9 @@ static int adam_step_gpu(lm_adam *opt, double lr, double grad_scale)
 fail:
 	opt->params_valid = 0;
 	return -1;
+fail_mutated:
+	opt->params_valid = 0;
+	return -2;
 }
 
 int lm_muon_newton_schulz(const ann_real *x, ann_real *out, int rows,
@@ -839,15 +851,26 @@ void lm_adam_step_scaled(lm_adam *opt, double lr, double grad_scale)
 	** seg_gather uploads. Without it those grads are never applied.
 	*/
 	gpu_device_sync();
-	if (gpu_available() && adam_step_gpu(opt, lr, grad_scale) == 0) {
-		gpu_op_prof_dump();	/* ANN_OP_PROF=1 only */
-		/*
-		** Host bias / LN vectors were rewritten by the D2H scatter:
-		** drop their cached device copies so the next forward uploads
-		** the updated values instead of the ones cached at step 1.
-		*/
-		gpu_half_wt_invalidate(NULL);
-		return;
+	if (gpu_available()) {
+		int grc = adam_step_gpu(opt, lr, grad_scale);
+
+		if (grc == 0) {
+			gpu_op_prof_dump();	/* ANN_OP_PROF=1 only */
+			/*
+			** Host bias / LN vectors were rewritten by the D2H scatter:
+			** drop their cached device copies so the next forward uploads
+			** the updated values instead of the ones cached at step 1.
+			*/
+			gpu_half_wt_invalidate(NULL);
+			return;
+		}
+		if (grc == -2) {
+			fprintf(stderr, "[adam] step %d: GPU step failed "
+			    "mid-update; skipping host fallback to avoid "
+			    "double-stepping\n", opt->t);
+			gpu_half_wt_invalidate(NULL);
+			return;
+		}
 	}
 	/* Say it once: on a GPU run this path is many times slower. */
 	if (gpu_available()) {

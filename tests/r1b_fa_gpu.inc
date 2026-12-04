@@ -142,7 +142,8 @@ static void r1b_fa_check(int nb, int nt, int nh, int dh, double *err)
 	    ref + 4 * n, ref + n, ref + 2 * n, ref + 3 * n);
 	for (j = 0; j < 5; j++)
 		err[j] = 0.0;
-	for (fused = 0; fused < 2; fused++) {
+	/* 0 = separate D_i, 1 = fused D_i, 2 = merged 3*D QKV + skip32 dK/dV. */
+	for (fused = 0; fused < 3; fused++) {
 		double e[5];
 
 		assert(gpu_fa2_selftest(nb, nt, nh, dh, in, in + n, in + 2 * n,

@@ -151,7 +151,8 @@ extern "C" int gpu_swiglu_bwd(ann_real *dpre, const ann_real *dh,
 	** themselves.
 	*/
 	twin = NULL;
-	if (g_compute_prec == GPU_PREC_BF16 && !g_fp8_fwd && ew_is_dev(dpre)) {
+	if (g_compute_prec == GPU_PREC_BF16 && !g_fp8_fwd && ew_is_dev(dpre)
+	    && twin_emit_on()) {
 		pthread_mutex_lock(&g_gemm_mu);
 		twin = grad_twin_reserve(dpre, n * 2);
 		pthread_mutex_unlock(&g_gemm_mu);
@@ -161,23 +162,32 @@ extern "C" int gpu_swiglu_bwd(ann_real *dpre, const ann_real *dh,
 	    || ew_acquire(&rh, 1, dh, n * sizeof(ann_real), 1, 0) != 0
 	    || ew_acquire(&rp, 2, pre, n * 2 * sizeof(ann_real), 1, 0) != 0) {
 		pthread_mutex_unlock(&g_ew_mu);
-		if (twin)
+		if (twin) {
+			pthread_mutex_lock(&g_gemm_mu);
 			grad_twin_forget(dpre);
+			pthread_mutex_unlock(&g_gemm_mu);
+		}
 		return -1;
 	}
 	swiglu_bwd_kernel<<<swiglu_grid(n), EW_BLOCK, 0, g_st>>>(rd.dev,
 	    (__nv_bfloat16 *)twin, rh.dev, rp.dev, rows, ff);
 	if (ew_launch_ok() != 0) {
 		pthread_mutex_unlock(&g_ew_mu);
-		if (twin)
+		if (twin) {
+			pthread_mutex_lock(&g_gemm_mu);
 			grad_twin_forget(dpre);
+			pthread_mutex_unlock(&g_gemm_mu);
+		}
 		return -1;
 	}
 	g_swiglu_launches++;
 	if ((rc = ew_release(&rd)) < 0) {
 		pthread_mutex_unlock(&g_ew_mu);
-		if (twin)
+		if (twin) {
+			pthread_mutex_lock(&g_gemm_mu);
 			grad_twin_forget(dpre);
+			pthread_mutex_unlock(&g_gemm_mu);
+		}
 		return -1;
 	}
 	rc = ew_finish_sync(rc) == 0 ? 0 : -1;

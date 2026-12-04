@@ -116,6 +116,7 @@ extern "C" int gpu_r1b_ce_zloss(ann_real *logits, const int *tgt, int rows,
 	static ann_real *s_db_dev;
 	static ann_real *s_db_host;
 	static size_t s_db_cap;
+	static h2d_stage s_tgt;
 	ew_ref rt;
 	size_t need_db;
 	int capturing;
@@ -171,12 +172,18 @@ extern "C" int gpu_r1b_ce_zloss(ann_real *logits, const int *tgt, int rows,
 			s_db_cap = need_db;
 		}
 	}
-	/* Device targets (staged ids) as they are; host ones go up first. */
+	/* Device targets (staged ids) as they are; host ones go up pinned. */
 	if (ew_is_dev(tgt))
 		rt.dev = (ann_real *)tgt;
-	else if (capturing || ew_acquire(&rt, 1, tgt, (size_t)rows * sizeof(int),
-	    1, 0) != 0)
+	else if (capturing)
 		goto early;
+	else {
+		size_t nbt = (size_t)rows * sizeof(int);
+
+		rt.dev = (ann_real *)h2d_stage_put(&s_tgt, tgt, nbt);
+		if (!rt.dev && ew_acquire(&rt, 1, tgt, nbt, 1, 0) != 0)
+			goto early;
+	}
 	cudaMemsetAsync(g_ce_dev, 0, sizeof(float), g_st);
 	cudaMemsetAsync(g_r1b_z_dev, 0, sizeof(float), g_st);
 	cudaMemsetAsync(s_db_dev, 0, need_db, g_st);

@@ -18,7 +18,8 @@ else ifneq ($(wildcard /usr/include/ncurses/curses.h),)
 NCURSES_CFLAGS=-DANN_NCURSES -I/usr/include/ncurses
 NCURSES_LIBS=-lncurses
 endif
-CFLAGS=-W -Wall -ansi -pedantic -std=c99 $(OPT) $(OPENMP) $(ARCH) $(INCLUDES) $(NCURSES_CFLAGS)
+BUILD_FLAGS=$(strip $(OPT) $(OPENMP) $(ARCH) $(NCURSES_CFLAGS))
+CFLAGS=-W -Wall -ansi -pedantic -std=c99 $(OPT) $(OPENMP) $(ARCH) $(INCLUDES) $(NCURSES_CFLAGS) -DANN_BUILD_FLAGS='"$(BUILD_FLAGS)"'
 LDFLAGS=-lm $(OPENMP) $(NCURSES_LIBS)
 EXEC=anni
 OBJDIR=objects

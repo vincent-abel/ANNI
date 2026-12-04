@@ -82,7 +82,13 @@ int lm_arch_is_legacy(void)
 
 void lm_set_z_loss(double coef)
 {
-	g_z_loss = coef > 0.0 ? coef : 0.0;
+	double next = coef > 0.0 ? coef : 0.0;
+
+	if (next != g_z_loss) {
+		g_z_loss = next;
+		g_z_state = 0;
+		lm_graph_invalidate();
+	}
 }
 
 double lm_z_loss(void)
@@ -804,6 +810,7 @@ static int ce_rows_backward(lm *model, const mat *hv, const int *tgt, int rows,
 			    : -1.0;
 		goto gemms;
 	}
+	g_z_state = 0;
 
 	/*
 	** 2+3 in one kernel for BF16 batch training: softmax, CE, db_head and

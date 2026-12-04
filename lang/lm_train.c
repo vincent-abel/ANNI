@@ -1276,9 +1276,20 @@ double lm_eval_bytes_per_token(const lm *model, const text_dataset *ds, int k)
 		*/
 		if (n < 2)
 			continue;
-		w = lm_decode(model, ids + 1, n - 1, out, cap);
-		if (w < 0)
-			continue;
+		if (model->bpe) {
+			w = lm_decode(model, ids + 1, n - 1, out, cap);
+			if (w < 0)
+				continue;
+		} else {
+			int j;
+
+			w = 0;
+			for (j = 1; j < n; j++) {
+				if (ids[j] >= VOCAB_SPECIALS
+				    && ids[j] < VOCAB_SPECIALS + LM_BYTE_VOCAB)
+					w++;
+			}
+		}
 		bytes += w;
 		tokens += n - 1;
 	}
@@ -1515,6 +1526,7 @@ int lm_train_write_manifest(const char *ckpt_path, const lm_run_manifest *m)
 	struct tm *tm;
 	FILE *fp;
 	int i;
+	int ga;
 
 	if (!ckpt_path || !m)
 		return -1;
@@ -1577,12 +1589,20 @@ int lm_train_write_manifest(const char *ckpt_path, const lm_run_manifest *m)
 	    lm_arch_cur.qk_norm, lm_arch_cur.final_norm,
 	    (double)lm_arch_cur.rope_theta);
 	fprintf(fp, "\t\"z_loss\": %.6g,\n", lm_z_loss());
+	ga = g_grad_accum;
+	if (g_tokens_per_step > 0 && m->batch > 0 && m->window > 0) {
+		int tok = m->batch * m->window;
+
+		ga = (g_tokens_per_step + tok - 1) / tok;
+		if (ga < 1)
+			ga = 1;
+	}
 	fprintf(fp, "\t\"optimizer\": {\"lr\": %.6g, \"beta1\": %.6g, "
 	    "\"beta2\": %.6g, \"eps\": %.6g, \"weight_decay\": %.6g, "
 	    "\"grad_clip\": %.6g, \"muon\": %d, \"bf16_master\": %d, "
 	    "\"batch\": %d, \"grad_accum\": %d, \"tokens_per_step\": %d},\n",
 	    m->lr, m->beta1, m->beta2, m->eps, g_weight_decay, g_grad_clip,
-	    m->muon, m->bf16_master, m->batch, g_grad_accum,
+	    m->muon, m->bf16_master, m->batch, ga,
 	    g_tokens_per_step);
 	manifest_data(fp, "data", m->data);
 	manifest_data(fp, "val_data", m->val_data);
@@ -2057,6 +2077,17 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 				if (g_train_ctl && g_train_ctl->quit_save) {
 					quit = 1;
 					break;
+				}
+				if (g_token_budget > 0) {
+					long at1 = ((long)(epoch_base + ep) * nw
+					    + idx) * (long)ds->window;
+
+					at_now = at1;
+					if (at1 >= g_token_budget) {
+						g_budget_hit = 1;
+						quit = 1;
+						break;
+					}
 				}
 			}
 			/*

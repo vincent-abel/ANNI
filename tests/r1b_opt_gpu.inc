@@ -20,6 +20,7 @@ static void r1b_opt_gpu_one(int rows, int cols, int bf16_master)
 	float *wg = malloc((size_t)n * sizeof(float));
 	float *mg = malloc((size_t)n * sizeof(float));
 	float *gz = malloc((size_t)n * sizeof(float));
+	unsigned short *wb = malloc((size_t)n * sizeof(unsigned short));
 	float *d_w;
 	float *d_g;
 	float *d_m;
@@ -37,7 +38,7 @@ static void r1b_opt_gpu_one(int rows, int cols, int bf16_master)
 	double mmax = 0.0;
 	int k;
 
-	assert(w && g && m && u && o && wc && wg && mg && gz && wsb > 0);
+	assert(w && g && m && u && o && wc && wg && mg && gz && wb && wsb > 0);
 	srand(77 + rows);
 	for (k = 0; k < n; k++) {
 		w[k] = (float)(0.05 * ((double)rand() / RAND_MAX - 0.5));
@@ -60,6 +61,7 @@ static void r1b_opt_gpu_one(int rows, int cols, int bf16_master)
 	assert(gpu_memcpy_d2h(wg, d_w, (size_t)n * 4) == 0);
 	assert(gpu_memcpy_d2h(mg, d_m, (size_t)n * 4) == 0);
 	assert(gpu_memcpy_d2h(gz, d_g, (size_t)n * 4) == 0);
+	assert(gpu_memcpy_d2h(wb, d_wb, (size_t)n * 2) == 0);
 	/* CPU reference, the host step's expressions. */
 	for (k = 0; k < n; k++) {
 		float gg = g[k] * (float)gs;
@@ -81,6 +83,8 @@ static void r1b_opt_gpu_one(int rows, int cols, int bf16_master)
 	for (k = 0; k < n; k++) {
 		double d = fabs((double)wg[k] - wc[k]);
 		double up = fabs((double)wc[k] - w[k]);
+		float wf = r1b_bf16_rne(wg[k]);
+		unsigned int wu;
 
 		if (d > dmax)
 			dmax = d;
@@ -91,6 +95,8 @@ static void r1b_opt_gpu_one(int rows, int cols, int bf16_master)
 		assert(gz[k] == 0.0f);
 		if (bf16_master)
 			assert(r1b_bf16_rne(wg[k]) == wg[k]);
+		memcpy(&wu, &wf, sizeof(wu));
+		assert(wb[k] == (unsigned short)(wu >> 16));
 	}
 	printf("  r1b_opt: Muon %dx%d%s GPU vs CPU: max |dW| diff %.3g (max update %.3g), M diff %.3g\n",
 	    rows, cols, bf16_master ? " BF16 master" : "", dmax, umax, mmax);
@@ -111,6 +117,108 @@ static void r1b_opt_gpu_one(int rows, int cols, int bf16_master)
 	free(wg);
 	free(mg);
 	free(gz);
+	free(wb);
+}
+
+/* Direct unit check of gpu_r1b_adam_step_sr vs CPU reference. */
+static void r1b_opt_gpu_adam_sr(void)
+{
+	const int n = 1024;
+	const int base = 17;
+	const int t = 5;
+	const unsigned seed = 42u;
+	const double lr = 1e-3;
+	const double b1 = 0.9;
+	const double b2 = 0.95;
+	const double eps = 1e-8;
+	const double wd = 0.1;
+	const double gs = 0.5;
+	float *p = malloc((size_t)n * sizeof(float));
+	float *g = malloc((size_t)n * sizeof(float));
+	float *m = malloc((size_t)n * sizeof(float));
+	float *v = malloc((size_t)n * sizeof(float));
+	float *pg = malloc((size_t)n * sizeof(float));
+	float *mg = malloc((size_t)n * sizeof(float));
+	float *vg = malloc((size_t)n * sizeof(float));
+	float *gz = malloc((size_t)n * sizeof(float));
+	unsigned short *pb = malloc((size_t)n * sizeof(unsigned short));
+	float *d_p, *d_g, *d_m, *d_v;
+	void *d_pb;
+	double bc1 = 1.0 - pow(b1, (double)t);
+	double bc2 = 1.0 - pow(b2, (double)t);
+	int diffs = 0;
+	int k;
+
+	assert(p && g && m && v && pg && mg && vg && gz && pb);
+	srand(314);
+	for (k = 0; k < n; k++) {
+		p[k] = r1b_bf16_rne((float)(0.2 * ((double)rand() / RAND_MAX - 0.5)));
+		g[k] = (float)((double)rand() / RAND_MAX - 0.5);
+		m[k] = (float)(0.1 * ((double)rand() / RAND_MAX - 0.5));
+		v[k] = (float)(0.05 * ((double)rand() / RAND_MAX));
+	}
+	d_p = (float *)gpu_malloc((size_t)n * 4);
+	d_g = (float *)gpu_malloc((size_t)n * 4);
+	d_m = (float *)gpu_malloc((size_t)n * 4);
+	d_v = (float *)gpu_malloc((size_t)n * 4);
+	d_pb = gpu_malloc((size_t)n * 2);
+	assert(d_p && d_g && d_m && d_v && d_pb);
+	assert(gpu_memcpy_h2d(d_p, p, (size_t)n * 4) == 0);
+	assert(gpu_memcpy_h2d(d_g, g, (size_t)n * 4) == 0);
+	assert(gpu_memcpy_h2d(d_m, m, (size_t)n * 4) == 0);
+	assert(gpu_memcpy_h2d(d_v, v, (size_t)n * 4) == 0);
+	gpu_adam_set_weight_decay(wd);
+	assert(gpu_r1b_adam_step_sr(d_p, d_pb, d_g, d_m, d_v, n, lr, b1, b2,
+	    eps, t, gs, seed, base) == 0);
+	assert(gpu_stream_sync() == 0);
+	assert(gpu_memcpy_d2h(pg, d_p, (size_t)n * 4) == 0);
+	assert(gpu_memcpy_d2h(pb, d_pb, (size_t)n * 2) == 0);
+	assert(gpu_memcpy_d2h(mg, d_m, (size_t)n * 4) == 0);
+	assert(gpu_memcpy_d2h(vg, d_v, (size_t)n * 4) == 0);
+	assert(gpu_memcpy_d2h(gz, d_g, (size_t)n * 4) == 0);
+	for (k = 0; k < n; k++) {
+		double gg = (double)g[k] * gs;
+		double mm = b1 * (double)m[k] + (1.0 - b1) * gg;
+		double vv = b2 * (double)v[k] + (1.0 - b2) * gg * gg;
+		double pp = (double)p[k] - lr * (mm / bc1) / (sqrt(vv / bc2) + eps);
+		float pc;
+		unsigned int pu;
+
+		pp -= lr * wd * pp;
+		pc = r1b_bf16_sr((float)pp, r1b_sr_hash(seed, (unsigned)t,
+		    (unsigned)(base + k)));
+		assert(gz[k] == 0.0f);
+		assert(fabs((double)mg[k] - mm) <= 1e-6);
+		assert(fabs((double)vg[k] - vv) <= 1e-6);
+		assert(r1b_bf16_rne(pg[k]) == pg[k]);
+		memcpy(&pu, &pg[k], sizeof(pu));
+		assert(pb[k] == (unsigned short)(pu >> 16));
+		if (pg[k] != pc) {
+			double a = fabs((double)pc) > 1.0 / 64.0
+			    ? fabs((double)pc) : 1.0 / 64.0;
+
+			assert(fabs((double)pg[k] - (double)pc)
+			    <= ldexp(1.0, ilogb(a) - 7));
+			diffs++;
+		}
+	}
+	assert(diffs <= 8);
+	printf("  r1b_opt: Adam SR GPU vs CPU (%d elements, %d boundary ulp flips)\n",
+	    n, diffs);
+	gpu_free(d_p);
+	gpu_free(d_g);
+	gpu_free(d_m);
+	gpu_free(d_v);
+	gpu_free(d_pb);
+	free(p);
+	free(g);
+	free(m);
+	free(v);
+	free(pg);
+	free(mg);
+	free(vg);
+	free(gz);
+	free(pb);
 }
 
 /* Host copy of every weight the optimizer owns, in slot order. */
@@ -321,6 +429,7 @@ static void test_r1b_opt_gpu(void)
 {
 	if (!gpu_available())
 		return;
+	r1b_opt_gpu_adam_sr();
 	r1b_opt_gpu_one(64, 256, 0);
 	r1b_opt_gpu_one(256, 64, 0);
 	r1b_opt_gpu_one(64, 256, 1);

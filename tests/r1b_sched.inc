@@ -74,6 +74,30 @@ static void test_r1b_sched_wsd(void)
 ** The corpus loop stops at the token budget with a checkpoint and does not
 ** flag the run as stopped on request; the lr follows the tokens.
 */
+typedef struct	sched_probe {
+	double	base_lr;
+	int	steps;
+	int	saves;
+	int	saw_decay;
+} sched_probe;
+
+static void sched_probe_cb(const train_progress *p, void *ud)
+{
+	sched_probe *sp = (sched_probe *)ud;
+
+	if (p->event == TRAIN_EV_STEP) {
+		long at0 = (long)sp->steps * 16L;
+		double want = lm_train_tokens_lr(sp->base_lr, at0);
+
+		assert(sched_near(p->lr, want));
+		if (p->lr < sp->base_lr)
+			sp->saw_decay = 1;
+		sp->steps++;
+	} else if (p->event == TRAIN_EV_SAVE) {
+		sp->saves++;
+	}
+}
+
 static void test_r1b_sched_budget_stop(void)
 {
 	text_dataset *ds;
@@ -81,6 +105,7 @@ static void test_r1b_sched_budget_stop(void)
 	lm_adam *opt;
 	lm *back;
 	lm_adam *bopt;
+	sched_probe sp;
 	int ep;
 	int step;
 	int nw;
@@ -98,12 +123,17 @@ static void test_r1b_sched_budget_stop(void)
 	/* Half of the first epoch, in steps of 2 windows. */
 	budget = (long)(nw / 2 / 2 * 2) * 8;
 	lm_train_set_token_budget(budget);
+	lm_train_set_wsd(0.5, 1e-4);
 	lm_train_set_lr_schedule(1, 0, "wsd");
+	memset(&sp, 0, sizeof(sp));
+	sp.base_lr = 1e-3;
+	lm_train_set_progress(sched_probe_cb, &sp);
 	assert(lm_train_corpus(m, ds, opt, 3, 2, 1e-3, 0,
 	    "objects/test_r1b_budget.bin", 0, 0, 0) >= 0.0);
 	assert(lm_train_budget_reached());
 	assert(!lm_train_stopped());
 	assert(opt->t == (int)(budget / 16));
+	assert(sp.steps == opt->t && sp.saw_decay && sp.saves == 1);
 	back = lm_load_checkpoint("objects/test_r1b_budget.bin", &bopt, &ep,
 	    &step);
 	assert(back && bopt);
@@ -111,7 +141,26 @@ static void test_r1b_sched_budget_stop(void)
 	assert(bopt->t == opt->t);
 	lm_free(&back);
 	lm_adam_free(&bopt);
+
+	/* Exact epoch-boundary budget: flags budget_reached and saves once. */
+	budget = (long)nw * 8;
+	lm_train_set_token_budget(budget);
+	memset(&sp, 0, sizeof(sp));
+	sp.base_lr = 1e-3;
+	assert(lm_train_corpus(m, ds, opt, 2, 2, 1e-3, 0,
+	    "objects/test_r1b_budget.bin", 0, 0, 0) >= 0.0);
+	assert(lm_train_budget_reached());
+	assert(!lm_train_stopped());
+	assert(sp.saves == 1);
+	back = lm_load_checkpoint("objects/test_r1b_budget.bin", &bopt, &ep,
+	    &step);
+	assert(back && bopt && ep == 1 && step == 0);
+	lm_free(&back);
+	lm_adam_free(&bopt);
+
+	lm_train_set_progress(NULL, NULL);
 	lm_train_set_token_budget(0);
+	lm_train_set_wsd(0.15, 0.0);
 	lm_train_set_lr_schedule(0, 0, "none");
 	lm_train_set_step_tokens(1);
 	remove("objects/test_r1b_budget.bin");
@@ -168,11 +217,13 @@ static void test_r1b_sched_manifest(void)
 	mf.data = "data/toy_micro.txt";
 	mf.vocab_size = 260;
 	mf.window = 8;
+	mf.batch = 2;
 	mf.lr = 1e-3;
 	mf.beta1 = 0.9;
 	mf.beta2 = 0.95;
 	mf.eps = 1e-8;
 	lm_train_set_token_budget(1000);
+	lm_train_set_tokens_per_step(64);
 	assert(lm_train_write_manifest(ck, &mf) == 0);
 	s = sched_slurp(path);
 	assert(strstr(s, "\"command\": \"anni lm train --data a \\\"b\\\".txt "
@@ -180,6 +231,7 @@ static void test_r1b_sched_manifest(void)
 	assert(strstr(s, "\"git_commit\": \""));
 	assert(strstr(s, "\"token_budget\": 1000"));
 	assert(strstr(s, "\"d_model\": "));
+	assert(strstr(s, "\"grad_accum\": 4"));
 	assert(strstr(s, "\"rope_theta\": "));
 	assert(strstr(s, "\"z_loss\": "));
 	assert(strstr(s, "\"beta2\": 0.95"));
@@ -203,6 +255,7 @@ static void test_r1b_sched_manifest(void)
 	assert(sched_count(s, "\"started_at\"") == 4);
 	free(s);
 	lm_train_set_token_budget(0);
+	lm_train_set_tokens_per_step(0);
 	remove(path);
 }
 
@@ -259,6 +312,53 @@ static void test_r1b_sched_eval(void)
 	text_dataset_free(&ds);
 	lm_free(&back);
 	lm_free(&m);
+
+	/* Byte-vocab specials (< VOCAB_SPECIALS) contribute 0 bytes. */
+	for (i = 0; i < 200; i++)
+		vals[i] = (i % 8 == 1) ? VOCAB_BOS : VOCAB_SPECIALS + 'a';
+	fp = fopen(ip, "wb");
+	assert(fp && fwrite(vals, sizeof(int), 200, fp) == 200);
+	fclose(fp);
+	files[0] = ip;
+	assert(lm_eval_run(mp, files, 1, 8, 5, NULL, res) == 0);
+	assert(fabs(res[0].bytes_per_token - 6.0 / 7.0) < 1e-12);
+
+	/* LMCA + BPE model and a missing first file: valid JSON, bpt > 1. */
+	{
+		const char *sample = "the quick brown fox jumps over the lazy dog "
+		    "the quick brown fox jumps over the lazy dog "
+		    "the quick brown fox jumps over the lazy dog ";
+		lm_arch prev = lm_arch_cur;
+		lm_arch mod;
+		bpe *tok;
+		lm *mb;
+		int bid[64];
+		int nb;
+
+		lm_arch_modern(&mod);
+		lm_arch_force(&mod);
+		tok = bpe_train_text(sample, strlen(sample), 280);
+		assert(tok);
+		nb = bpe_encode_n(tok, sample, strlen(sample), bid, 64);
+		assert(nb >= 16);
+		mb = lm_create_bpe(tok);
+		assert(mb && lm_save(mb, mp) == 0);
+		fp = fopen(ip, "wb");
+		assert(fp && fwrite(bid, sizeof(int), (size_t)nb, fp) == (size_t)nb);
+		fclose(fp);
+		remove(jp);
+		files[0] = "objects/test_r1b_eval_missing.bin";
+		files[1] = ip;
+		assert(lm_eval_run(mp, files, 2, 8, 2, jp, res) == -1);
+		assert(res[1].nll > 0.0);
+		assert(res[1].bytes_per_token > 1.0);
+		s = sched_slurp(jp);
+		assert(strstr(s, "\"files\": [{\"path\": ") != NULL);
+		assert(strstr(s, "\"files\": [,") == NULL);
+		free(s);
+		lm_free(&mb);
+		lm_arch_force(&prev);
+	}
 	remove(mp);
 	remove(ip);
 	remove(jp);

@@ -6945,15 +6945,18 @@ extern "C" int gpu_fa2_selftest(int B, int T, int H, int dh, const float *q,
 	const size_t n = (size_t)B * T * H * dh;
 	const size_t nr = (size_t)B * H * T;
 	const float scale = (float)(1.0 / sqrt((double)dh));
-	const fa2_lay lay = fa2_lay_rows(T, H * dh, dh);
+	const int merged = (fused == 2);
+	const int Dm = H * dh;
+	const fa2_lay lay_qkv = fa2_lay_rows(T, merged ? 3 * Dm : Dm, dh);
+	const fa2_lay lay_out = fa2_lay_rows(T, Dm, dh);
 	const float *src[4];
 	__nv_bfloat16 *h16 = NULL, *d16 = NULL;
 	float *d32 = NULL;
-	__nv_bfloat16 *bq, *bk, *bv, *bdo, *o16, *dk16, *dv16;
+	__nv_bfloat16 *bq, *bk, *bv, *bdo, *o16, *dqkv16, *dk16, *dv16;
 	float *dout, *dlse, *ddq, *ddk, *ddv, *ddvec;
 	cudaEvent_t e0 = NULL, e1 = NULL;
 	size_t i;
-	int j, it, rc = -1;
+	int j, r, c, it, rc = -1;
 
 	if (!fa2_args_ok(B, T, H, dh) || !fa2_ok(T, dh))
 		return -1;
@@ -6963,19 +6966,36 @@ extern "C" int gpu_fa2_selftest(int B, int T, int H, int dh, const float *q,
 	src[3] = dO;
 	h16 = (__nv_bfloat16 *)malloc(4 * n * sizeof(*h16));
 	if (!h16
-	    || cudaMalloc((void **)&d16, 7 * n * sizeof(*d16)) != cudaSuccess
+	    || cudaMalloc((void **)&d16, 8 * n * sizeof(*d16)) != cudaSuccess
 	    || cudaMalloc((void **)&d32, (4 * n + 2 * nr) * sizeof(float)) != cudaSuccess)
 		goto st_out;
-	for (j = 0; j < 4; j++)
-		for (i = 0; i < n; i++)
-			h16[(size_t)j * n + i] = __float2bfloat16(src[j][i]);
-	bq = d16;
-	bk = d16 + n;
-	bv = d16 + 2 * n;
+	if (merged) {
+		for (r = 0; r < B * T; r++)
+			for (c = 0; c < Dm; c++) {
+				size_t s = (size_t)r * Dm + c;
+				size_t dst = (size_t)r * 3 * Dm + c;
+
+				h16[dst] = __float2bfloat16(q[s]);
+				h16[dst + Dm] = __float2bfloat16(k[s]);
+				h16[dst + 2 * Dm] = __float2bfloat16(v[s]);
+				h16[3 * n + s] = __float2bfloat16(dO[s]);
+			}
+		bq = d16;
+		bk = d16 + Dm;
+		bv = d16 + 2 * Dm;
+	} else {
+		for (j = 0; j < 4; j++)
+			for (i = 0; i < n; i++)
+				h16[(size_t)j * n + i] = __float2bfloat16(src[j][i]);
+		bq = d16;
+		bk = d16 + n;
+		bv = d16 + 2 * n;
+	}
 	bdo = d16 + 3 * n;
 	o16 = d16 + 4 * n;
-	dk16 = d16 + 5 * n;
-	dv16 = d16 + 6 * n;
+	dqkv16 = d16 + 5 * n;
+	dk16 = merged ? dqkv16 + Dm : d16 + 5 * n;
+	dv16 = merged ? dqkv16 + 2 * Dm : d16 + 6 * n;
 	dout = d32;
 	ddq = d32 + n;
 	ddk = d32 + 2 * n;
@@ -6988,7 +7008,7 @@ extern "C" int gpu_fa2_selftest(int B, int T, int H, int dh, const float *q,
 	for (it = 0; it <= iters; it++) {
 		if (it == 1)
 			cudaEventRecord(e0, g_st);
-		if (fa2_fwd_launch_lay(dout, dlse, bq, bk, bv, B, T, H, dh, scale, lay, o16) != 0)
+		if (fa2_fwd_launch_lay(dout, dlse, bq, bk, bv, B, T, H, dh, scale, lay_qkv, o16) != 0)
 			goto st_out;
 	}
 	if (iters > 0) {
@@ -7007,8 +7027,9 @@ extern "C" int gpu_fa2_selftest(int B, int T, int H, int dh, const float *q,
 		if (!fused)
 			attn_fa_dvec16_kernel<<<(unsigned)((nr + 255) / 256), 256, 0, g_st>>>(
 			    ddvec, bdo, dout, (int)nr, T, H, dh);
-		if (fa2_bwd_launch_lay16(ddq, ddk, ddv, bq, bk, bv, bdo, dlse, ddvec, B, T, H,
-		    dh, scale, lay, lay, dk16, dv16, fused ? dout : NULL, 0) != 0)
+		if (fa2_bwd_launch_lay16(ddq, merged ? NULL : ddk, merged ? NULL : ddv,
+		    bq, bk, bv, bdo, dlse, ddvec, B, T, H, dh, scale, lay_qkv, lay_out,
+		    dk16, dv16, fused ? dout : NULL, merged ? 3 * Dm : 0) != 0)
 			goto st_out;
 	}
 	if (iters > 0) {
@@ -7022,21 +7043,43 @@ extern "C" int gpu_fa2_selftest(int B, int T, int H, int dh, const float *q,
 	if (cudaStreamSynchronize(g_st) != cudaSuccess || cudaGetLastError() != cudaSuccess
 	    || cudaMemcpy(o, dout, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
 	    || cudaMemcpy(lse, dlse, nr * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
-	    || cudaMemcpy(dq, ddq, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
-	    || cudaMemcpy(dk, ddk, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
-	    || cudaMemcpy(dv, ddv, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
-	    || cudaMemcpy(h16, o16, 3 * n * sizeof(*h16), cudaMemcpyDeviceToHost) != cudaSuccess)
+	    || cudaMemcpy(dq, ddq, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
 		goto st_out;
-	/* Twins: the same FP32 values rounded to nearest, so bit-equal. */
-	for (j = 0; j < 3; j++) {
-		const float *f = j == 0 ? o : j == 1 ? dk : dv;
-
+	if (merged) {
+		if (cudaMemcpy(h16, o16, 4 * n * sizeof(*h16), cudaMemcpyDeviceToHost) != cudaSuccess)
+			goto st_out;
 		for (i = 0; i < n; i++) {
-			__nv_bfloat16 r = __float2bfloat16(f[i]);
+			__nv_bfloat16 ro = __float2bfloat16(o[i]);
 
-			if (*(unsigned short *)&r != *(unsigned short *)&h16[(size_t)j * n + i]) {
-				fprintf(stderr, "gpu_fa2_selftest: twin %d differs at %zu\n", j, i);
+			if (*(unsigned short *)&ro != *(unsigned short *)&h16[i]) {
+				fprintf(stderr, "gpu_fa2_selftest: o16 differs at %zu\n", i);
 				goto st_out;
+			}
+		}
+		for (r = 0; r < B * T; r++)
+			for (c = 0; c < Dm; c++) {
+				size_t s = (size_t)r * Dm + c;
+				size_t src16 = n + (size_t)r * 3 * Dm + c;
+
+				dk[s] = __bfloat162float(h16[src16 + Dm]);
+				dv[s] = __bfloat162float(h16[src16 + 2 * Dm]);
+			}
+	} else {
+		if (cudaMemcpy(dk, ddk, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
+		    || cudaMemcpy(dv, ddv, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
+		    || cudaMemcpy(h16, o16, 3 * n * sizeof(*h16), cudaMemcpyDeviceToHost) != cudaSuccess)
+			goto st_out;
+		/* Twins: the same FP32 values rounded to nearest, so bit-equal. */
+		for (j = 0; j < 3; j++) {
+			const float *f = j == 0 ? o : j == 1 ? dk : dv;
+
+			for (i = 0; i < n; i++) {
+				__nv_bfloat16 r16 = __float2bfloat16(f[i]);
+
+				if (*(unsigned short *)&r16 != *(unsigned short *)&h16[(size_t)j * n + i]) {
+					fprintf(stderr, "gpu_fa2_selftest: twin %d differs at %zu\n", j, i);
+					goto st_out;
+				}
 			}
 		}
 	}
