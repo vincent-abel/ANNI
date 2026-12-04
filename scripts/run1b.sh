@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 1B run (docs/run1b-plan.md): the run1b block recipe, Muon, BF16 masters,
+# 1B run (docs/run1b-plan.md): the run1b block recipe, Muon, BF16 masters, FP8,
 # WSD over a token budget, held-out eval every 100M tokens.
 #
-#   scripts/run1b.sh --validate      # ~1 h run of a 160M model, same recipe (tmux run1b-val)
+#   scripts/run1b.sh --validate      # ~35 min run of a 160M model, same recipe (tmux run1b-val)
 #   scripts/run1b.sh --check         # CHECK_SECONDS at the full shape, prints peak VRAM
 #   scripts/run1b.sh                 # start (or reattach to) the full run (tmux run1b)
 #   tmux attach -t run1b             # watch; Ctrl-b d to detach
@@ -11,14 +11,27 @@
 # The shape and recipe are runtime flags, so the run uses ./anni as built
 # from HEAD (make cuda). Pretraining resumes from $OUT when it exists. The
 # script never stops other GPU jobs: free the card first.
+#
+# Data paths come from run1b.local.env (copy run1b.env and set DATA_DIR);
+# TRAIN, VAL, VOCAB and DATA_DIR in the environment override it.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+if [ -f run1b.local.env ]; then
+	CONF=run1b.local.env
+else
+	CONF=run1b.env
+	echo "run1b: no run1b.local.env, using the example paths of run1b.env" >&2
+fi
+DATA_DIR_ENV=${DATA_DIR:-}
+# shellcheck source=/dev/null
+. "./$CONF"
+DATA_DIR=${DATA_DIR_ENV:-$DATA_DIR}
 ANNI=${ANNI:-./anni}
-VOCAB=${VOCAB:-data/mix100k.vocab}
-TRAIN=${TRAIN:-data/docs/mix100k_train_ids.bin}
-VAL=${VAL:-data/mix100k_val_ids.bin}
+VOCAB=${VOCAB:-$DATA_DIR/mix100k.vocab}
+TRAIN=${TRAIN:-$DATA_DIR/docs/mix100k_train_ids.bin}
+VAL=${VAL:-$DATA_DIR/docs/mix100k_val_ids.bin}
 WINDOW=${WINDOW:-1024}
 # Batch 1 takes the single-sequence path, which runs attention on the host
 # beyond T = 256: keep B >= 2 (131,072 tokens per step either way).
@@ -37,9 +50,9 @@ EVAL_EVERY=100000000
 if [ "${1:-}" = "--validate" ] || [ "${RUN1B_VALIDATE:-}" = 1 ]; then
 	export RUN1B_VALIDATE=1
 	# 160M parameters (12 blocks of 6 heads of 128, SwiGLU 2048, 100k
-	# table): about 45k tokens/s, so 150M tokens is about an hour. The
-	# R1B2 ids may not exist yet: the 555M run's data by default.
-	TRAIN=${VAL_TRAIN:-data/mix100k_train_ids.bin}
+	# table): about 73k tokens/s in FP8, so 150M tokens is about 35 min.
+	# The same data as the full run unless VAL_TRAIN names another file.
+	TRAIN=${VAL_TRAIN:-$TRAIN}
 	SHAPE="--d-model 768 --heads 6 --d-ff 2048 --blocks 12"
 	BATCH=2
 	ACCUM=16
@@ -57,7 +70,8 @@ log() { echo "[$(date '+%F %T')] $SESSION: $*"; }
 need_free_gpu() {
 	local vram
 	vram=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
-	if [ "$vram" -ge "${GPU_FREE_MIB:-4096}" ]; then
+	# The 1B shape needs about 15 GB of the 16: only the desktop may stay.
+	if [ "$vram" -ge "${GPU_FREE_MIB:-1536}" ]; then
 		log "GPU holds ${vram} MiB; free it first (or set GPU_FREE_MIB)"
 		exit 1
 	fi
@@ -74,7 +88,7 @@ train() {
 	    --lr 3e-4 --lr-schedule wsd --lr-warmup "$WARMUP" \
 	    --decay-frac 0.15 --token-budget "$BUDGET" \
 	    --adam-beta2 0.95 --grad-clip 1.0 --weight-decay 0.1 \
-	    --flash-attn --bf16 --cuda-graphs --eval-windows 1024 \
+	    --flash-attn --bf16 --fp8 --cuda-graphs --act-checkpoint --eval-windows 1024 \
 	    --eval-every-tokens "$EVAL_EVERY" \
 	    --ckpt-minutes 30 --seed 1 $EXTRA -d
 }
@@ -108,8 +122,8 @@ if [ "${1:-}" != "--inside" ]; then
 	# A tmux server started earlier keeps its own environment: pass the
 	# overrides on the command line, or the session falls back to defaults.
 	pass=""
-	for v in RUN1B_VALIDATE ANNI VOCAB TRAIN VAL VAL_TRAIN VAL_TOKENS \
-	    WINDOW BATCH ACCUM BUDGET EXTRA; do
+	for v in RUN1B_VALIDATE ANNI DATA_DIR VOCAB TRAIN VAL VAL_TRAIN VAL_TOKENS \
+	    WINDOW BATCH ACCUM BUDGET EXTRA CHECK_SECONDS; do
 		[ -n "${!v+x}" ] && pass+=" $v=$(printf %q "${!v}")"
 	done
 	tmux new-session -d -s "$SESSION" \
