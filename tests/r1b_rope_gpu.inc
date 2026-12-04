@@ -183,10 +183,19 @@ static void test_r1b_rope_gpu(void)
 {
 	printf("rope + qk-norm: packed GPU attention vs single-sequence host rope\n");
 	r1b_rope_gpu_packed();
-	r1b_rope_gpu_recipe(1);
-	printf("rope + qk-norm LM: bf16 vs fp32\n");
+	/*
+	** The LM checks use SwiGLU with rope: without sinusoids, the ReLU FFN
+	** of a fresh model flips its mask under BF16 rounding often enough to
+	** move the gradients by ~7% (measured), which the run never uses.
+	*/
+	{
+		lm_arch a = { 0, 1, 1, 1, 0, 100000.0f };
+
+		lm_arch_force(&a);
+	}
+	printf("rope + qk-norm + swiglu LM: bf16 vs fp32\n");
 	check_tracks_fp32("bf16-rope", GPU_PREC_BF16, 2e-3, 0.2, 0.1);
-	printf("rope + qk-norm LM: cuda graphs vs plain run\n");
+	printf("rope + qk-norm + swiglu LM: cuda graphs vs plain run\n");
 	check_graphs_match("bf16-rope", GPU_PREC_BF16, 2e-5, 1e-6);
 	r1b_rope_gpu_recipe(0);
 }
