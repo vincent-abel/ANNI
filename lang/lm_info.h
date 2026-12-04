@@ -19,6 +19,7 @@ typedef struct	lm_info {
 	char		path[512];
 	long		file_bytes;
 	int		magic_kind;	/* LM_INFO_MAGIC_* */
+	int		arch_modern;	/* LMCA block-recipe prefix present */
 	int		real_size;
 	int		d_model;
 	int		n_heads;

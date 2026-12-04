@@ -45,6 +45,20 @@ int lm_info_peek(const char *path, lm_info *out)
 		fclose(fp);
 		return -1;
 	}
+	if (magic == (int)LM_MAGIC_ARCH) {
+		int ver;
+		int nf;
+
+		/* Block-recipe prefix: version, count, flags, f32 rope_theta. */
+		if (read_i32_fp(fp, &ver) != 0 || read_i32_fp(fp, &nf) != 0
+		    || nf < 0 || nf > 64
+		    || fseek(fp, (long)nf * 4 + 4, SEEK_CUR) != 0
+		    || read_i32_fp(fp, &magic) != 0) {
+			fclose(fp);
+			return -1;
+		}
+		out->arch_modern = 1;
+	}
 	if (magic == (int)LM_MAGIC_F64) {
 		out->magic_kind = LM_INFO_MAGIC_LMCK;
 		out->real_size = 8;
@@ -202,7 +216,8 @@ void lm_info_print(const lm_info *info, FILE *fp)
 	if (info->file_bytes > 0)
 		fprintf(fp, "file size:     %.2f MB (%ld bytes)\n",
 		    (double)info->file_bytes / 1e6, info->file_bytes);
-	fprintf(fp, "format:        %s\n", magic_name(info->magic_kind));
+	fprintf(fp, "format:        %s%s\n", magic_name(info->magic_kind),
+	    info->arch_modern ? " (+LMCA block recipe)" : "");
 	fprintf(fp, "ann_real:      %d bytes\n", info->real_size);
 	fprintf(fp, "architecture:  d=%d heads=%d ff=%d ctx=%d blocks=%d\n",
 	    info->d_model, info->n_heads, info->d_ff, info->max_ctx,

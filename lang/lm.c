@@ -19,6 +19,60 @@
 lm_shape lm_shape_cur = { LM_DEFAULT_D_MODEL, LM_DEFAULT_N_HEADS,
     LM_DEFAULT_D_FF, LM_DEFAULT_N_BLOCKS };
 static int g_shape_frozen;
+lm_arch lm_arch_cur = { 0, 0, 0, 0, 0, 100000.0f };
+static double g_z_loss;
+
+int lm_arch_set(const lm_arch *a)
+{
+	if (!a || a->rope_theta <= 1.0f) {
+		fprintf(stderr, "lm: invalid block recipe (rope_theta must be > 1)\n");
+		return -1;
+	}
+	if (a->rmsnorm == lm_arch_cur.rmsnorm && a->swiglu == lm_arch_cur.swiglu
+	    && a->rope == lm_arch_cur.rope && a->qk_norm == lm_arch_cur.qk_norm
+	    && a->final_norm == lm_arch_cur.final_norm
+	    && a->rope_theta == lm_arch_cur.rope_theta)
+		return 0;
+	if (g_shape_frozen) {
+		fprintf(stderr, "lm: another block recipe asked, but this process "
+		    "already holds a model (one recipe per process)\n");
+		return -1;
+	}
+	lm_arch_cur = *a;
+	return 0;
+}
+
+void lm_arch_force(const lm_arch *a)
+{
+	if (a)
+		lm_arch_cur = *a;
+}
+
+void lm_arch_modern(lm_arch *a)
+{
+	a->rmsnorm = 1;
+	a->swiglu = 1;
+	a->rope = 1;
+	a->qk_norm = 1;
+	a->final_norm = 1;
+	a->rope_theta = 100000.0f;
+}
+
+int lm_arch_is_legacy(void)
+{
+	return !lm_arch_cur.rmsnorm && !lm_arch_cur.swiglu && !lm_arch_cur.rope
+	    && !lm_arch_cur.qk_norm && !lm_arch_cur.final_norm;
+}
+
+void lm_set_z_loss(double coef)
+{
+	g_z_loss = coef > 0.0 ? coef : 0.0;
+}
+
+double lm_z_loss(void)
+{
+	return g_z_loss;
+}
 
 int lm_shape_set(int d_model, int n_heads, int d_ff, int n_blocks)
 {
@@ -124,6 +178,8 @@ static lm *lm_create_with(vocab *v, bpe *tok, int tied)
 	}
 	model->vocab = v;
 	model->bpe = tok;
+	model->embed = NULL;
+	model->ln_f = NULL;
 	model->vocab_size = vocab_size(model->vocab);
 	if (!tied)
 		model->embed = embed_create(model->vocab_size);
@@ -134,8 +190,10 @@ static lm *lm_create_with(vocab *v, bpe *tok, int tied)
 	model->db_head = vec_create(model->vocab_size);
 	if (tied)
 		model->embed = embed_create_tied(model->w_head, model->dw_head);
+	model->ln_f = lm_arch_cur.final_norm ? layernorm_create() : NULL;
 	if (!model->embed || !model->tr || !model->w_head || !model->b_head
-	    || !model->dw_head || !model->db_head) {
+	    || !model->dw_head || !model->db_head
+	    || (lm_arch_cur.final_norm && !model->ln_f)) {
 		model->bpe = NULL;	/* caller keeps ownership on failure */
 		lm_free(&model);
 		return NULL;
@@ -222,6 +280,7 @@ void lm_free(lm **model)
 	vec_free(&(*model)->b_head);
 	mat_free(&(*model)->dw_head);
 	vec_free(&(*model)->db_head);
+	layernorm_free(&(*model)->ln_f);
 	free(*model);
 	*model = NULL;
 }
@@ -234,6 +293,8 @@ void lm_zero_grad(lm *model)
 	transformer_zero_grad(model->tr);
 	mat_zero(model->dw_head);
 	vec_zero(model->db_head);
+	if (model->ln_f)
+		layernorm_zero_grad(model->ln_f);
 }
 
 /*

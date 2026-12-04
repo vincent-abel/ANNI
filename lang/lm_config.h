@@ -65,4 +65,42 @@ int	lm_shape_set(int d_model, int n_heads, int d_ff, int n_blocks);
 void	lm_shape_freeze(void);
 int	lm_shape_frozen(void);
 
+/*
+** Block recipe, a runtime value like the shape: the run1b block turns each
+** part on, a checkpoint stores it (lm_serialize.c), and the first lm_create
+** freezes it with the shape. All zero is the original block (LayerNorm,
+** ReLU FFN, sinusoidal positions), which old checkpoints use.
+**
+**   rmsnorm     RMSNorm instead of LayerNorm; layernorm.beta stays 0 and
+**               gets no gradient, so the tensor list does not change
+**   swiglu      SwiGLU FFN: ffn.w1 is D x (2 D_FF), gate | up side by side
+**   rope        rotary positions on Q and K; no sinusoids are added
+**   qk_norm     parameter-free RMS norm of each Q and K head, before RoPE
+**   final_norm  a norm (LayerNorm or RMSNorm) before the head: lm.ln_f
+**   rope_theta  RoPE base (100000 for run1b)
+*/
+typedef struct	lm_arch {
+	int	rmsnorm;
+	int	swiglu;
+	int	rope;
+	int	qk_norm;
+	int	final_norm;
+	float	rope_theta;
+} lm_arch;
+
+extern lm_arch	lm_arch_cur;
+
+/* Same contract as lm_shape_set: -1 with a message once frozen to another. */
+int	lm_arch_set(const lm_arch *a);
+/* The run1b recipe: every part on, rope_theta 100000. */
+void	lm_arch_modern(lm_arch *a);
+/* 1 when every part is off (the original block). */
+int	lm_arch_is_legacy(void);
+/*
+** Tests only: set the recipe even when frozen. Every module copies the
+** parts it needs from lm_arch_cur into its own object at create time, so a
+** test may switch the recipe once it has freed the models of the old one.
+*/
+void	lm_arch_force(const lm_arch *a);
+
 #endif

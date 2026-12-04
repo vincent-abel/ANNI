@@ -245,6 +245,12 @@ anni-latent: latent/viewer.c latent/project.c latent/project.h latent/npy.c late
 
 latent: anni-probe anni-latent
 
+# Every object and test rebuilds when any project header changes (the seam
+# headers and .inc files of the run1b work are included across modules).
+HDRS=$(wildcard net/*.h num/*.h num/*.cuh num/*.inc lang/*.h cli/*.h compat/*.h main.h tests/*.inc)
+$(OBJ) $(CUDA_OBJ) $(TEST_LIB_OBJ) $(TEST_OBJDIR)/chat_session.o \
+    $(TEST_GPU_LIB_OBJ) $(TEST_GPU_OBJDIR)/gpu_cuda.o $(TEST) $(TEST_GPU): $(HDRS)
+
 clean:
 	rm -rf $(OBJDIR) $(LATENT_OBJDIR)
 

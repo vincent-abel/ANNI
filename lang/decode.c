@@ -24,8 +24,10 @@ lm_decoder *lm_decoder_create(lm *model)
 	tblock *b;
 	int i;
 
+	/* The device decoder implements the legacy block only: callers fall
+	** back to the host path for the modern recipe (lm_arch_cur). */
 	if (!model || !model->tr || !model->w_head
-	    || !gpu_available())
+	    || !gpu_available() || !lm_arch_is_legacy())
 		return NULL;
 	d = calloc(1, sizeof(*d));
 	if (!d)

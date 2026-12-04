@@ -100,10 +100,62 @@ static int read_block(FILE *fp, tblock *b)
 	return 0;
 }
 
+static int write_arch(FILE *fp)
+{
+	float theta;
+
+	if (lm_arch_is_legacy())
+		return 0;
+	theta = lm_arch_cur.rope_theta;
+	if (write_i32(fp, (int)LM_MAGIC_ARCH) != 0
+	    || write_i32(fp, LM_ARCH_VERSION) != 0
+	    || write_i32(fp, LM_ARCH_NFLAGS) != 0
+	    || write_i32(fp, lm_arch_cur.rmsnorm) != 0
+	    || write_i32(fp, lm_arch_cur.swiglu) != 0
+	    || write_i32(fp, lm_arch_cur.rope) != 0
+	    || write_i32(fp, lm_arch_cur.qk_norm) != 0
+	    || write_i32(fp, lm_arch_cur.final_norm) != 0
+	    || fwrite(&theta, sizeof(theta), 1, fp) != 1)
+		return -1;
+	return 0;
+}
+
+/* After the LMCA magic: read the recipe and make it current. */
+static int read_arch(FILE *fp)
+{
+	lm_arch a;
+	int version;
+	int n;
+	int f[LM_ARCH_NFLAGS];
+	int i;
+
+	if (read_i32(fp, &version) != 0 || read_i32(fp, &n) != 0)
+		return -1;
+	if (version != LM_ARCH_VERSION || n != LM_ARCH_NFLAGS) {
+		fprintf(stderr, "lm: unknown block recipe (LMCA version %d, %d "
+		    "flags); this build reads version %d\n", version, n,
+		    LM_ARCH_VERSION);
+		return -1;
+	}
+	for (i = 0; i < n; i++)
+		if (read_i32(fp, &f[i]) != 0)
+			return -1;
+	if (fread(&a.rope_theta, sizeof(a.rope_theta), 1, fp) != 1)
+		return -1;
+	a.rmsnorm = f[0];
+	a.swiglu = f[1];
+	a.rope = f[2];
+	a.qk_norm = f[3];
+	a.final_norm = f[4];
+	return lm_arch_set(&a);
+}
+
 static int write_weights(FILE *fp, const lm *model)
 {
 	int i;
 
+	if (write_arch(fp) != 0)
+		return -1;
 	if (write_i32(fp, model->embed->tied ? (int)LM_MAGIC_TIED
 	    : model->bpe ? (int)LM_MAGIC_BPE : (int)LM_MAGIC) != 0
 	    || write_i32(fp, (int)sizeof(ann_real)) != 0)
@@ -120,6 +172,9 @@ static int write_weights(FILE *fp, const lm *model)
 		if (write_block(fp, &model->tr->blocks[i]) != 0)
 			return -1;
 	}
+	if (model->ln_f && (write_vec(fp, model->ln_f->gamma) != 0
+	    || write_vec(fp, model->ln_f->beta) != 0))
+		return -1;
 	if (write_mat(fp, model->w_head) != 0 || write_vec(fp, model->b_head) != 0)
 		return -1;
 	return 0;
@@ -145,6 +200,15 @@ static lm *read_model(FILE *fp)
 
 	if (read_i32(fp, &magic) != 0)
 		return NULL;
+	if (magic == (int)LM_MAGIC_ARCH) {
+		if (read_arch(fp) != 0 || read_i32(fp, &magic) != 0)
+			return NULL;
+	} else {
+		static const lm_arch legacy = { 0, 0, 0, 0, 0, 100000.0f };
+
+		if (lm_arch_set(&legacy) != 0)
+			return NULL;
+	}
 	if (magic == (int)LM_MAGIC_F64) {
 		fprintf(stderr, "lm: incompatible checkpoint: file is a legacy "
 		    "double-precision (LMCK) model; this build uses %d-byte "
@@ -209,6 +273,9 @@ static lm *read_model(FILE *fp)
 		if (read_block(fp, &model->tr->blocks[i]) != 0)
 			goto fail;
 	}
+	if (model->ln_f && (read_vec_into(fp, model->ln_f->gamma) != 0
+	    || read_vec_into(fp, model->ln_f->beta) != 0))
+		goto fail;
 	if (read_mat_into(fp, model->w_head) != 0 || read_vec_into(fp, model->b_head) != 0)
 		goto fail;
 	return model;

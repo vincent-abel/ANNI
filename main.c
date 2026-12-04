@@ -1382,6 +1382,40 @@ static int run_lm_merge(int argc, char **argv)
 }
 
 /*
+** Block recipe of a new model: --arch modern (all of the below), or each
+** piece alone: --rmsnorm --swiglu --rope [--rope-theta X] --qk-norm
+** --final-norm. A loaded checkpoint keeps its own recipe. --z-loss X sets
+** the training z-loss coefficient (0 = off).
+*/
+static int lm_arch_from_args(int argc, char **argv)
+{
+	lm_arch a;
+	const char *arch;
+
+	a = lm_arch_cur;
+	arch = arg_value(argc, argv, "--arch", NULL);
+	if (arch && arg_eq(arch, "modern"))
+		lm_arch_modern(&a);
+	else if (arch && !arg_eq(arch, "legacy")) {
+		fprintf(stderr, "lm: --arch takes modern or legacy\n");
+		return -1;
+	}
+	if (arg_flag(argc, argv, NULL, "--rmsnorm"))
+		a.rmsnorm = 1;
+	if (arg_flag(argc, argv, NULL, "--swiglu"))
+		a.swiglu = 1;
+	if (arg_flag(argc, argv, NULL, "--rope"))
+		a.rope = 1;
+	if (arg_flag(argc, argv, NULL, "--qk-norm"))
+		a.qk_norm = 1;
+	if (arg_flag(argc, argv, NULL, "--final-norm"))
+		a.final_norm = 1;
+	a.rope_theta = (float)atof(arg_value(argc, argv, "--rope-theta", "100000"));
+	lm_set_z_loss(atof(arg_value(argc, argv, "--z-loss", "0")));
+	return lm_arch_set(&a);
+}
+
+/*
 ** --d-model / --heads / --d-ff / --blocks: the shape of a new model. A
 ** loaded checkpoint keeps its own shape and overrides these.
 */
@@ -1393,10 +1427,12 @@ static int lm_shape_from_args(int argc, char **argv)
 	sprintf(def[1], "%d", LM_N_HEADS);
 	sprintf(def[2], "%d", LM_D_FF);
 	sprintf(def[3], "%d", LM_N_BLOCKS);
-	return lm_shape_set(atoi(arg_value(argc, argv, "--d-model", def[0])),
+	if (lm_shape_set(atoi(arg_value(argc, argv, "--d-model", def[0])),
 	    atoi(arg_value(argc, argv, "--heads", def[1])),
 	    atoi(arg_value(argc, argv, "--d-ff", def[2])),
-	    atoi(arg_value(argc, argv, "--blocks", def[3])));
+	    atoi(arg_value(argc, argv, "--blocks", def[3]))) != 0)
+		return -1;
+	return lm_arch_from_args(argc, argv);
 }
 
 static int run_lm(int argc, char **argv)

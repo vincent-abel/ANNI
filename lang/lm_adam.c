@@ -67,12 +67,21 @@ int lm_param_count(const lm *model)
 	n = model->w_head->rows * model->w_head->cols + model->b_head->n;
 	if (!model->embed->tied)
 		n += model->embed->table->rows * model->embed->table->cols;
+	/* Actual tensor sizes: SwiGLU stores w1 as D x 2*D_FF (gate|up). */
 	for (i = 0; i < model->tr->n_blocks; i++) {
-		n += 4 * LM_D_MODEL * LM_D_MODEL;
-		n += LM_D_MODEL * LM_D_FF + LM_D_FF + LM_D_FF * LM_D_MODEL
-		    + LM_D_MODEL;
-		n += 4 * LM_D_MODEL;
+		const tblock *b = &model->tr->blocks[i];
+
+		n += b->attn->wq->rows * b->attn->wq->cols
+		    + b->attn->wk->rows * b->attn->wk->cols
+		    + b->attn->wv->rows * b->attn->wv->cols
+		    + b->attn->wo->rows * b->attn->wo->cols;
+		n += b->ffn->w1->rows * b->ffn->w1->cols + b->ffn->b1->n
+		    + b->ffn->w2->rows * b->ffn->w2->cols + b->ffn->b2->n;
+		n += b->ln1->gamma->n + b->ln1->beta->n
+		    + b->ln2->gamma->n + b->ln2->beta->n;
 	}
+	if (model->ln_f)
+		n += model->ln_f->gamma->n + model->ln_f->beta->n;
 	return n;
 }
 
@@ -90,7 +99,7 @@ lm_adam *lm_adam_create(lm *model)
 	if (!opt)
 		return NULL;
 	opt->slots = calloc((size_t)n, sizeof(lm_adam_slot));
-	opt->segs = calloc((size_t)(4 + 12 * model->tr->n_blocks),
+	opt->segs = calloc((size_t)(6 + 12 * model->tr->n_blocks),
 	    sizeof(lm_adam_seg));
 	if (!opt->slots || !opt->segs) {
 		free(opt->slots);
@@ -133,6 +142,10 @@ lm_adam *lm_adam_create(lm *model)
 		add_vec(opt, &i, b->ln1->beta, b->ln1->dbeta);
 		add_vec(opt, &i, b->ln2->gamma, b->ln2->dgamma);
 		add_vec(opt, &i, b->ln2->beta, b->ln2->dbeta);
+	}
+	if (model->ln_f) {
+		add_vec(opt, &i, model->ln_f->gamma, model->ln_f->dgamma);
+		add_vec(opt, &i, model->ln_f->beta, model->ln_f->dbeta);
 	}
 	opt->n = i;
 	return opt;

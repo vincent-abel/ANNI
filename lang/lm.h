@@ -19,8 +19,16 @@ typedef struct	lm {
 	vec		*b_head;
 	mat		*dw_head;
 	vec		*db_head;
+	layernorm	*ln_f;		/* lm_arch_cur.final_norm, else NULL */
 	int		vocab_size;
 } lm;
+
+/*
+** z-loss: adds coef * (log Z)^2 per predicting row to the training loss,
+** Z the softmax normaliser of the logits (keeps them from drifting). 0 = off.
+*/
+void	lm_set_z_loss(double coef);
+double	lm_z_loss(void);
 
 /*
 ** B sequences of T tokens packed back to back: n = B*T rows. Classic

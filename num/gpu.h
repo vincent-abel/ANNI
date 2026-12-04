@@ -386,4 +386,11 @@ int	gpu_dec_kv_load(gpu_dec *g, int layer, const ann_real *k_host,
 int	gpu_dec_step(gpu_dec *g, int id, int pos, ann_real *logits);
 void	gpu_dec_free(gpu_dec **g);
 
+/* run1b seams, one per worker (docs/run1b-plan.md). */
+#include "gpu_r1b_rms.h"
+#include "gpu_r1b_swiglu.h"
+#include "gpu_r1b_rope.h"
+#include "gpu_r1b_lm.h"
+#include "gpu_r1b_opt.h"
+
 #endif

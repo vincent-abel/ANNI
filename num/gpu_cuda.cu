@@ -10699,3 +10699,10 @@ extern "C" void gpu_dec_free(gpu_dec **gp)
 	free(g);
 	*gp = NULL;
 }
+
+/* run1b seams, one per worker (docs/run1b-plan.md). */
+#include "gpu_r1b_rms.cuh"
+#include "gpu_r1b_swiglu.cuh"
+#include "gpu_r1b_rope.cuh"
+#include "gpu_r1b_lm.cuh"
+#include "gpu_r1b_opt.cuh"

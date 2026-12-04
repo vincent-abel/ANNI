@@ -1847,6 +1847,14 @@ static void test_lm_bench_packed(void)
 	lm_free(&m);
 }
 
+/* run1b seams, one per worker. */
+#include "r1b_rms.inc"
+#include "r1b_swiglu.inc"
+#include "r1b_rope.inc"
+#include "r1b_opt.inc"
+#include "r1b_lm.inc"
+#include "r1b_sched.inc"
+
 int main(void)
 {
 	test_mse_known();
@@ -1927,6 +1935,12 @@ int main(void)
 		lm_free(&m);
 	}
 	test_lm_bench_packed();
+	test_r1b_rms();
+	test_r1b_swiglu();
+	test_r1b_rope();
+	test_r1b_opt();
+	test_r1b_lm();
+	test_r1b_sched();
 	puts("ok");
 	return 0;
 }

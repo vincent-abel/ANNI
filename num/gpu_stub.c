@@ -840,3 +840,10 @@ void gpu_dec_free(gpu_dec **g)
 {
 	(void)g;
 }
+
+/* run1b seams, one per worker (docs/run1b-plan.md). */
+#include "gpu_stub_r1b_rms.inc"
+#include "gpu_stub_r1b_swiglu.inc"
+#include "gpu_stub_r1b_rope.inc"
+#include "gpu_stub_r1b_lm.inc"
+#include "gpu_stub_r1b_opt.inc"

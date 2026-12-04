@@ -871,6 +871,14 @@ static void check_long_prefill(void)
 	lm_free(&m);
 }
 
+/* run1b seams, one per worker. */
+#include "r1b_rms_gpu.inc"
+#include "r1b_swiglu_gpu.inc"
+#include "r1b_rope_gpu.inc"
+#include "r1b_fa_gpu.inc"
+#include "r1b_opt_gpu.inc"
+#include "r1b_lm_gpu.inc"
+
 int main(void)
 {
 	if (!gpu_available()) {
@@ -907,6 +915,12 @@ int main(void)
 	check_long_ctx();
 	printf("long prompt prefill on the device decoder\n");
 	check_long_prefill();
+	test_r1b_rms_gpu();
+	test_r1b_swiglu_gpu();
+	test_r1b_rope_gpu();
+	test_r1b_fa_gpu();
+	test_r1b_opt_gpu();
+	test_r1b_lm_gpu();
 	printf("test_gpu: all passed\n");
 	return 0;
 }
