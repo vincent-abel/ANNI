@@ -6923,6 +6923,134 @@ fa_bwd_out:
 }
 
 /*
+** Test hook of the FA2 kernels (tests/r1b_fa_gpu.inc; declared there, not
+** in gpu.h): runs them on host [B*T][H*dh] FP32 q, k, v, dO, rounded to
+** BF16 here as the fused QKV GEMM and the Wo dgrad twin round them, in
+** the dense model layout. Fills o, lse (B*H*T), dq, dk, dv. fused: D_i
+** inside the backward from the FP32 O (the production default), else
+** from attn_fa_dvec16_kernel (ANN_FA2_DVEC=0). The BF16 twins of O, dK,
+** dV are written too and must equal the rounded FP32 outputs. iters > 0
+** times iters forward and backward calls (ms[0], ms[1]: ms per call; the
+** backward includes the dq memset). 0 = ok, -1 = refused, CUDA error or
+** twin mismatch.
+*/
+extern "C" int gpu_fa2_selftest(int B, int T, int H, int dh, const float *q,
+	const float *k, const float *v, const float *dO, float *o, float *lse,
+	float *dq, float *dk, float *dv, int fused, int iters, double *ms)
+{
+	const size_t n = (size_t)B * T * H * dh;
+	const size_t nr = (size_t)B * H * T;
+	const float scale = (float)(1.0 / sqrt((double)dh));
+	const fa2_lay lay = fa2_lay_rows(T, H * dh, dh);
+	const float *src[4];
+	__nv_bfloat16 *h16 = NULL, *d16 = NULL;
+	float *d32 = NULL;
+	__nv_bfloat16 *bq, *bk, *bv, *bdo, *o16, *dk16, *dv16;
+	float *dout, *dlse, *ddq, *ddk, *ddv, *ddvec;
+	cudaEvent_t e0 = NULL, e1 = NULL;
+	size_t i;
+	int j, it, rc = -1;
+
+	if (!fa2_args_ok(B, T, H, dh) || !fa2_ok(T, dh))
+		return -1;
+	src[0] = q;
+	src[1] = k;
+	src[2] = v;
+	src[3] = dO;
+	h16 = (__nv_bfloat16 *)malloc(4 * n * sizeof(*h16));
+	if (!h16
+	    || cudaMalloc((void **)&d16, 7 * n * sizeof(*d16)) != cudaSuccess
+	    || cudaMalloc((void **)&d32, (4 * n + 2 * nr) * sizeof(float)) != cudaSuccess)
+		goto st_out;
+	for (j = 0; j < 4; j++)
+		for (i = 0; i < n; i++)
+			h16[(size_t)j * n + i] = __float2bfloat16(src[j][i]);
+	bq = d16;
+	bk = d16 + n;
+	bv = d16 + 2 * n;
+	bdo = d16 + 3 * n;
+	o16 = d16 + 4 * n;
+	dk16 = d16 + 5 * n;
+	dv16 = d16 + 6 * n;
+	dout = d32;
+	ddq = d32 + n;
+	ddk = d32 + 2 * n;
+	ddv = d32 + 3 * n;
+	dlse = d32 + 4 * n;
+	ddvec = dlse + nr;
+	if (cudaMemcpyAsync(d16, h16, 4 * n * sizeof(*h16), cudaMemcpyHostToDevice, g_st) != cudaSuccess
+	    || cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess)
+		goto st_out;
+	for (it = 0; it <= iters; it++) {
+		if (it == 1)
+			cudaEventRecord(e0, g_st);
+		if (fa2_fwd_launch_lay(dout, dlse, bq, bk, bv, B, T, H, dh, scale, lay, o16) != 0)
+			goto st_out;
+	}
+	if (iters > 0) {
+		float t;
+
+		cudaEventRecord(e1, g_st);
+		cudaEventSynchronize(e1);
+		cudaEventElapsedTime(&t, e0, e1);
+		ms[0] = t / iters;
+	}
+	for (it = 0; it <= iters; it++) {
+		if (it == 1)
+			cudaEventRecord(e0, g_st);
+		if (cudaMemsetAsync(ddq, 0, n * sizeof(float), g_st) != cudaSuccess)
+			goto st_out;
+		if (!fused)
+			attn_fa_dvec16_kernel<<<(unsigned)((nr + 255) / 256), 256, 0, g_st>>>(
+			    ddvec, bdo, dout, (int)nr, T, H, dh);
+		if (fa2_bwd_launch_lay16(ddq, ddk, ddv, bq, bk, bv, bdo, dlse, ddvec, B, T, H,
+		    dh, scale, lay, lay, dk16, dv16, fused ? dout : NULL, 0) != 0)
+			goto st_out;
+	}
+	if (iters > 0) {
+		float t;
+
+		cudaEventRecord(e1, g_st);
+		cudaEventSynchronize(e1);
+		cudaEventElapsedTime(&t, e0, e1);
+		ms[1] = t / iters;
+	}
+	if (cudaStreamSynchronize(g_st) != cudaSuccess || cudaGetLastError() != cudaSuccess
+	    || cudaMemcpy(o, dout, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
+	    || cudaMemcpy(lse, dlse, nr * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
+	    || cudaMemcpy(dq, ddq, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
+	    || cudaMemcpy(dk, ddk, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
+	    || cudaMemcpy(dv, ddv, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess
+	    || cudaMemcpy(h16, o16, 3 * n * sizeof(*h16), cudaMemcpyDeviceToHost) != cudaSuccess)
+		goto st_out;
+	/* Twins: the same FP32 values rounded to nearest, so bit-equal. */
+	for (j = 0; j < 3; j++) {
+		const float *f = j == 0 ? o : j == 1 ? dk : dv;
+
+		for (i = 0; i < n; i++) {
+			__nv_bfloat16 r = __float2bfloat16(f[i]);
+
+			if (*(unsigned short *)&r != *(unsigned short *)&h16[(size_t)j * n + i]) {
+				fprintf(stderr, "gpu_fa2_selftest: twin %d differs at %zu\n", j, i);
+				goto st_out;
+			}
+		}
+	}
+	rc = 0;
+st_out:
+	if (e0)
+		cudaEventDestroy(e0);
+	if (e1)
+		cudaEventDestroy(e1);
+	if (d16)
+		cudaFree(d16);
+	if (d32)
+		cudaFree(d32);
+	free(h16);
+	return rc;
+}
+
+/*
 ** B3: the Q/K/V projection backward from the merged BF16 [dQ|dK|dV] rows
 ** the FA2 backward left for dq:
 **   dx = [dQ|dK|dV] [Wq|Wk|Wv]^T		one GEMM, K = 3 D (packed weights)
