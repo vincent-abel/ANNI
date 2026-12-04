@@ -54,13 +54,13 @@ RUN = {"d": 1536, "f": 6272, "blocks": 14, "vocab": 100000, "heads": 24,
 OUT_ARG = re.compile(rb" out=(\S+)")
 
 
-def load_manifest(out: str) -> None:
+def load_manifest(out: str) -> bool:
     """Take the shape and recipe of the run from its manifest, if it has one."""
     path = ROOT / (out + ".manifest.json")
     try:
         m = json.loads(path.read_text())
     except (OSError, ValueError):
-        return
+        return False
     sh, arch, opt, sch = (m.get(k, {}) for k in ("shape", "arch", "optimizer", "schedule"))
     RUN.update(d=sh.get("d_model", RUN["d"]), f=sh.get("d_ff", RUN["f"]),
                blocks=sh.get("n_blocks", RUN["blocks"]), vocab=sh.get("vocab", RUN["vocab"]),
@@ -79,6 +79,7 @@ def load_manifest(out: str) -> None:
         RUN["optimizer"] = name
         RUN["adam"] = f"beta2 {opt.get('beta2', 0):g}, weight decay {opt.get('weight_decay', 0):g}"
         RUN["clip"] = f"{opt.get('grad_clip', 0):g}"
+    return True
 # Rough estimates, in tokens so they follow the real speed, set from the samples
 # of this run. The last value is the expected training loss, extended from its
 # curve.
@@ -211,6 +212,8 @@ class Log:
         self.lines: list[str] = []
         self.current = ""
         self.args: tuple | None = None
+        self.out = ""
+        self.manifest_loaded = False
         self.paused = False	# the trainer said "paused" and not "resumed" since
         self.saved = ""	# the last "saved checkpoint" line
         # held-out evals: [G tokens, NLL, standard error, bits/byte or None, windows]
@@ -225,7 +228,10 @@ class Log:
             self.window = int(t[4])	# the trainer's own window beats --window
             o = OUT_ARG.search(raw)
             if o:
-                load_manifest(o[1].decode())
+                self.out = o[1].decode()
+                self.manifest_loaded = load_manifest(self.out)
+        if self.out and not self.manifest_loaded:
+            self.manifest_loaded = load_manifest(self.out)
         r = RESUME.search(raw)
         if r:
             self.resume(r[1].decode(), int(r[2]) * self.window)
