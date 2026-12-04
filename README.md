@@ -496,6 +496,7 @@ What ChatGPT-class systems need **in code**, ordered so each section can ship as
 
 - [x] **EV1** Fixed prompt suite: `qbench/`, 40 chat questions scored by exact match or by running the code
 - [ ] **EV2** Window NLL + bits-per-byte + long-ctx NLL CLI (`lm eval`)
+- [x] **EV6** Held-out eval during training: every `--eval-every-tokens`, fixed windows spread over the validation file, log perplexity ± standard error, perplexity and bits per byte, on the live dashboard ([docs/held-out-eval.md](docs/held-out-eval.md))
 - [x] **EV3** Multiple-choice harness (logprob pick): `anni lm hellaswag`, 10,042 questions; see [docs/hellaswag.md](docs/hellaswag.md)
 - [ ] **EV4** Chat rubrics: format compliance (role tags, EOS), repetition / blank detectors
 - [ ] **EV5** CI smoke: tiny model + tiny SFT step + EV1 must not regress

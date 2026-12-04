@@ -63,6 +63,8 @@ static train_progress_fn g_progress_fn;
 static void *g_progress_ud;
 static train_control *g_train_ctl;
 static int g_train_stopped;	/* last run ended early on quit_save */
+static long g_eval_every_tokens;	/* 0 = no token-based held-out eval */
+static double g_eval_bytes_per_token;	/* of the eval windows; 0 = unknown */
 static int g_warmup_steps;
 static int g_decay_steps;
 static int g_sched_from;
@@ -101,6 +103,38 @@ void lm_train_set_control(train_control *ctl)
 int lm_train_stopped(void)
 {
 	return g_train_stopped;
+}
+
+void lm_train_set_eval_every_tokens(long tokens)
+{
+	g_eval_every_tokens = tokens > 0 ? tokens : 0;
+}
+
+void lm_train_set_eval_bytes_per_token(double bytes)
+{
+	g_eval_bytes_per_token = bytes > 0.0 ? bytes : 0.0;
+}
+
+int lm_eval_window(int i, int k, int nw)
+{
+	if (k <= 0 || k >= nw)
+		return i;
+	return (int)((long)i * (long)nw / (long)k);
+}
+
+/* Mean of N per-window NLLs and its standard error, from their sums. */
+static double probe_stats(double sum, double sq, int n, double *se)
+{
+	double mean;
+	double var;
+
+	mean = sum / (double)n;
+	if (se) {
+		var = n > 1 ? (sq - (double)n * mean * mean) / (double)(n - 1)
+		    : 0.0;
+		*se = var > 0.0 ? sqrt(var / (double)n) : 0.0;
+	}
+	return mean;
 }
 
 double lm_train_step_lr(double base_lr, int step)
@@ -925,7 +959,7 @@ static int resolve_batch(int batch_size, int T, int vocab, int max_b,
 }
 
 static double nll_windows_seq(const lm *model, const text_dataset *ds,
-	int max_windows)
+	int max_windows, double *se)
 {
 	int ids[LM_MAX_CTX];
 	int n;
@@ -933,6 +967,8 @@ static double nll_windows_seq(const lm *model, const text_dataset *ds,
 	int nw;
 	int lim;
 	double sum;
+	double sq;
+	double v;
 
 	if (!model || !ds)
 		return -1.0;
@@ -943,12 +979,16 @@ static double nll_windows_seq(const lm *model, const text_dataset *ds,
 	if (max_windows > 0 && max_windows < lim)
 		lim = max_windows;
 	sum = 0.0;
+	sq = 0.0;
 	for (i = 0; i < lim; i++) {
-		if (text_dataset_window(ds, i, ids, &n) != 0)
+		if (text_dataset_window(ds, lm_eval_window(i, lim, nw), ids,
+		    &n) != 0)
 			return -1.0;
-		sum += lm_nll(model, ids, n);
+		v = lm_nll(model, ids, n);
+		sum += v;
+		sq += v * v;
 	}
-	return sum / (double)lim;
+	return probe_stats(sum, sq, lim, se);
 }
 
 /*
@@ -959,13 +999,15 @@ static double nll_windows_seq(const lm *model, const text_dataset *ds,
 ** per-window path; a short tail and any unsupported case use lm_nll.
 */
 static double probe_windows(lm *model, const text_dataset *ds,
-	int max_windows, pack_ctx *pk)
+	int max_windows, pack_ctx *pk, double *se)
 {
 	static int on = -1;
 	int ids[LM_MAX_CTX];
 	int *buf;
 	double wn[256];
 	double sum;
+	double sq;
+	double v;
 	int nw;
 	int lim;
 	int i;
@@ -982,54 +1024,92 @@ static double probe_windows(lm *model, const text_dataset *ds,
 	nw = text_dataset_n_windows(ds);
 	if (!on || !pk || !model || nw <= 0 || ds->window != pk->T
 	    || pk->Bmax < 2 || pk->Bmax > 256)
-		return nll_windows_seq(model, ds, max_windows);
+		return nll_windows_seq(model, ds, max_windows, se);
 	lim = nw;
 	if (max_windows > 0 && max_windows < lim)
 		lim = max_windows;
 	B = pk->Bmax;
 	if (lim < B)
-		return nll_windows_seq(model, ds, max_windows);
+		return nll_windows_seq(model, ds, max_windows, se);
 	/* One live packed slot only (see pack_run). */
 	if (pk->slot[1].B)
 		pack_slot_free(&pk->slot[1]);
 	if (pack_slot_get(&pk->slot[0], B, pk->T) != 0)
-		return nll_windows_seq(model, ds, max_windows);
+		return nll_windows_seq(model, ds, max_windows, se);
 	buf = pk->ids_next;	/* pinned (B*T) staging; the prefetch is idle here */
 	if (pk->next_bb > 0) {
 		/* A prefetched batch is waiting in ids_next: do not clobber. */
 		buf = malloc((size_t)B * (size_t)pk->T * sizeof(int));
 		if (!buf)
-			return nll_windows_seq(model, ds, max_windows);
+			return nll_windows_seq(model, ds, max_windows, se);
 	}
 	sum = 0.0;
+	sq = 0.0;
 	done = 0;
 	while (done + B <= lim) {
 		for (j = 0; j < B; j++) {
-			if (text_dataset_window(ds, done + j,
+			if (text_dataset_window(ds,
+			    lm_eval_window(done + j, lim, nw),
 			    &buf[(size_t)j * pk->T], &n) != 0 || n != pk->T)
 				goto bail;
 		}
 		if (lm_nll_packed(model, pk->slot[0].c, buf, B, pk->T, wn) != 0)
 			goto bail;
-		for (j = 0; j < B; j++)
+		for (j = 0; j < B; j++) {
 			sum += wn[j];
+			sq += wn[j] * wn[j];
+		}
 		done += B;
 	}
 	for (i = done; i < lim; i++) {
-		if (text_dataset_window(ds, i, ids, &n) != 0)
+		if (text_dataset_window(ds, lm_eval_window(i, lim, nw), ids,
+		    &n) != 0)
 			goto bail;
-		sum += lm_nll(model, ids, n);
+		v = lm_nll(model, ids, n);
+		sum += v;
+		sq += v * v;
 	}
 	if (buf != pk->ids_next)
 		free(buf);
 	/* The probe reused the training cache buffers: recapture the graph. */
 	lm_graph_invalidate();
-	return sum / (double)lim;
+	return probe_stats(sum, sq, lim, se);
 bail:
 	if (buf != pk->ids_next)
 		free(buf);
 	lm_graph_invalidate();
-	return nll_windows_seq(model, ds, max_windows);
+	return nll_windows_seq(model, ds, max_windows, se);
+}
+
+/*
+** Held-out eval every --eval-every-tokens: the same K windows, spread over
+** the validation file, each time. Logs the mean NLL per token (the log
+** perplexity, in nats), its standard error over the windows, the
+** perplexity and, when the vocabulary is known, the bits per byte.
+*/
+static double train_eval_report(lm *model, const text_dataset *val, int k,
+	pack_ctx *pk, long at)
+{
+	char msg[240];
+	double se;
+	double v;
+	int nw;
+	int len;
+
+	v = probe_windows(model, val, k, pk, &se);
+	if (v < 0.0 || g_progress_fn)
+		return v;
+	nw = text_dataset_n_windows(val);
+	len = snprintf(msg, sizeof(msg), "eval at %ld tokens: val NLL %.4f "
+	    "+- %.4f (ppl %.2f", at, v, se, exp(v));
+	if (g_eval_bytes_per_token > 0.0 && len > 0 && len < (int)sizeof(msg))
+		len += snprintf(msg + len, sizeof(msg) - (size_t)len,
+		    ", %.4f bits/byte", v / log(2.0) / g_eval_bytes_per_token);
+	if (len > 0 && len < (int)sizeof(msg))
+		snprintf(msg + len, sizeof(msg) - (size_t)len, ", %d windows)",
+		    k > 0 && k < nw ? k : nw);
+	dbg_stamp(msg);
+	return v;
 }
 
 /*
@@ -1054,8 +1134,8 @@ double lm_nll_windows(const lm *model, const text_dataset *ds, int max_windows)
 	b = lim < PROBE_B ? lim : PROBE_B;
 	if (b < 2 || ds->window < 2 || ds->window > LM_MAX_CTX
 	    || pack_ctx_init_once(&tmp, b, ds->window) != 0)
-		return nll_windows_seq(model, ds, max_windows);
-	v = probe_windows((lm *)model, ds, max_windows, &tmp);
+		return nll_windows_seq(model, ds, max_windows, NULL);
+	v = probe_windows((lm *)model, ds, max_windows, &tmp, NULL);
 	pack_ctx_free(&tmp);
 	return v;
 }
@@ -1082,6 +1162,7 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 	int total_steps;
 	int done_steps;
 	long tokens_done;
+	long eval_mark = -1;	/* last eval multiple of g_eval_every_tokens */
 	int epoch_num;
 	int *order;
 	int j;
@@ -1149,7 +1230,8 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 			    eval_windows);
 			dbg_stamp(msg);
 		}
-		win = probe_windows(model, val ? val : ds, eval_windows, &pk);
+		win = probe_windows(model, val ? val : ds, eval_windows, &pk,
+		    NULL);
 	}
 	t0 = wall_sec();
 	last_ckpt = t0;
@@ -1399,13 +1481,29 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 				tp.epoch_done = idx;
 				tp.done_steps = done_steps;
 				tp.tokens_done = tokens_done;
-				if (val && eval_every > 0
+				if (val && g_eval_every_tokens > 0) {
+					long at = ((long)(epoch_base + ep) * nw
+					    + idx) * (long)ds->window;
+
+					if (eval_mark < 0)
+						eval_mark = at / g_eval_every_tokens;
+					else if (at / g_eval_every_tokens > eval_mark) {
+						double v;
+
+						eval_mark = at / g_eval_every_tokens;
+						v = train_eval_report(model, val,
+						    mid_wins, &pk, at);
+						if (v >= 0.0)
+							win = v;
+					}
+				} else if (val && eval_every > 0
 				    && train_mid_val_due(idx, nw, &next_mid_pct)) {
 					double v;
 					int pct = (int)(100.0 * (double)idx
 					    / (double)nw);
 
-					v = probe_windows(model, val, mid_wins, &pk);
+					v = probe_windows(model, val, mid_wins, &pk,
+					    NULL);
 					if (v >= 0.0)
 						win = v;
 					if (debug && !g_progress_fn) {
@@ -1506,7 +1604,7 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 			}
 			if (eval_every > 0 && ((ep + 1) % eval_every) == 0)
 				win = probe_windows(model, val ? val : ds,
-				    eval_windows, &pk);
+				    eval_windows, &pk, NULL);
 			epoch_num = epoch_base + ep + 1;
 			if (ckpt_path) {
 				if (lm_save_checkpoint(model, opt, epoch_num, 0,

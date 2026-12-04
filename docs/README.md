@@ -196,6 +196,7 @@ Full code checklists live in the root [`../README.md`](../README.md): **Capable 
 - [LR schedule on continue](lr-schedule-continue.md)
 - [Mid-epoch checkpoints](mid-epoch-checkpoints.md)
 - [Run control](run-control.md)
+- [Held-out eval during training](held-out-eval.md)
 - [Merging checkpoints](lm-merge.md)
 
 # How this neural network works
@@ -571,6 +572,9 @@ Windows of up to 2048 tokens instead of 256. Nothing in the weights depends on t
 
 ### [Run control](run-control.md)
 Pause, save now and save-and-stop by signal (`SIGUSR2`, `SIGUSR1`, `SIGTERM`; exit status 3), and the live dashboard's buttons for them plus Restart, which resumes from the save. Every save keeps the window reached.
+
+### [Held-out eval during training](held-out-eval.md)
+`--eval-every-tokens N`: the same windows, spread over the validation file, every N tokens; logs the log perplexity with its standard error, the perplexity and the bits per byte, shown on the live dashboard.
 
 ### [Merging checkpoints](lm-merge.md)
 `anni lm merge` writes the mean of 2 to 32 models of the same shape and tokenizer. The output has no Adam state.

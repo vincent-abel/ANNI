@@ -135,6 +135,44 @@ static void train_signals_install(void)
 }
 #endif
 
+/*
+** Bytes per token of the held-out eval windows (the K windows of
+** lm_eval_window), so the eval line can give bits per byte.
+*/
+static void eval_set_bytes(const text_dataset *val, const bpe *tok, int k)
+{
+	int ids[LM_MAX_CTX];
+	char *out;
+	long bytes;
+	long tokens;
+	int nw;
+	int cap;
+	int n;
+	int i;
+
+	nw = text_dataset_n_windows(val);
+	if (!tok || nw <= 0)
+		return;
+	if (k <= 0 || k > nw)
+		k = nw;
+	cap = LM_MAX_CTX * 64 + 1;
+	out = malloc((size_t)cap);
+	if (!out)
+		return;
+	bytes = 0;
+	tokens = 0;
+	for (i = 0; i < k; i++) {
+		if (text_dataset_window(val, lm_eval_window(i, k, nw), ids, &n)
+		    != 0)
+			break;
+		bytes += bpe_decode(tok, ids, n, out, cap);
+		tokens += n;
+	}
+	free(out);
+	if (tokens > 0)
+		lm_train_set_eval_bytes_per_token((double)bytes / (double)tokens);
+}
+
 static int run_lm_train_core(int argc, char **argv, int use_tower)
 {
 	lm *model;
@@ -278,6 +316,8 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 		    "--diverge-delta", "0")));
 		lm_train_set_ckpt_minutes(atoi(arg_value(argc, argv,
 		    "--ckpt-minutes", "0")));
+		lm_train_set_eval_every_tokens(atol(arg_value(argc, argv,
+		    "--eval-every-tokens", "0")));
 		if (arg_flag(argc, argv, NULL, "--varlen"))
 			lm_train_set_varlen(1);
 		if (arg_flag(argc, argv, NULL, "--cuda-graphs"))
@@ -503,8 +543,10 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 			fprintf(stderr, "lm train: cannot load --val-data %s\n",
 			    val_data);
 			text_dataset_free(&ds);
-		} else
+		} else {
 			text_dataset_set_stride(val_ds, window);
+			eval_set_bytes(val_ds, model->bpe, eval_windows);
+		}
 	}
 	if (!model || !opt || (stream ? !tstream : !ds)) {
 		lm_free(&model);
@@ -1460,7 +1502,7 @@ int main(int argc, char *argv[])
 		printf("                 [--adam-beta2 B] [--lr-sched-from STEP] [--tied]\n");
 		printf("                 [--lr RATE] [--window N]\n");
 		printf("                 [--batch N|auto] [--grad-accum K] [--vram-frac F]\n");
-		printf("                 [--seed N] [--eval-every N]\n");
+		printf("                 [--seed N] [--eval-every N] [--eval-every-tokens N]\n");
 		printf("                 [--eval-windows M] [-y|--force] [-d|--debug]\n");
 		printf("                 [--vocab PATH] [--tokenizer byte|bpe] [--vocab-size N]\n");
 		printf("                 [--bpe-max-bytes N] [--val-frac F] [--split doc|offset]\n");

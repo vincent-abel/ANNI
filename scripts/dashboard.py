@@ -68,6 +68,8 @@ RESUME = re.compile(rb"\[([\d-]+ [\d:]+)\] resuming epoch \d+ at window (\d+)/")
 TESTS = ROOT / "logs/run555m/tests"	# samples of scripts/run555m_checks.py
 HELLASWAG = ROOT / "logs/run555m/hellaswag.jsonl"	# one bench result per line
 TRAIN_ARGS = re.compile(rb"batch=(\d+) grad_accum=(\d+) lr=(\S+) window=(\d+)")
+EVAL = re.compile(rb"\] eval at (\d+) tokens: val NLL ([\d.]+) \+- ([\d.]+) \(ppl ([\d.]+)"
+                  rb"(?:, ([\d.]+) bits/byte)?, (\d+) windows\)")
 PAUSED = re.compile(rb"\] paused$")
 UNPAUSED = re.compile(rb"\] (resumed|stop requested while paused|lm train starting)$")
 STOP_WAIT = 1800	# seconds Restart waits for the trainer's last save
@@ -171,6 +173,8 @@ class Log:
         self.args: tuple | None = None
         self.paused = False	# the trainer said "paused" and not "resumed" since
         self.saved = ""	# the last "saved checkpoint" line
+        # held-out evals: [G tokens, NLL, standard error, bits/byte or None, windows]
+        self.evals: list[list] = []
         self.lock = threading.Lock()
 
     def line(self, raw: bytes) -> None:
@@ -185,6 +189,10 @@ class Log:
             self.paused = True
         elif UNPAUSED.search(raw):
             self.paused = False
+        e = EVAL.search(raw)
+        if e:
+            self.evals.append([int(e[1]) / 1e9, float(e[2]), float(e[3]),
+                               float(e[5]) if e[5] else None, int(e[6])])
         if b"saved checkpoint" in raw:
             self.saved = raw.decode("utf-8", "replace").strip()
         if not m:
@@ -228,6 +236,7 @@ class Log:
                                  "stopped": stopped[-1] if stopped else None})
         self.points = [p for p in self.points if p[0] * 1e9 <= tokens]
         self.recent = [p for p in self.recent if p[0] * 1e9 <= tokens]
+        self.evals = [e for e in self.evals if e[0] * 1e9 <= tokens]
         self.settled = tokens + RESUME_SETTLE
 
     def update(self) -> None:
@@ -257,7 +266,8 @@ class Log:
                     "resumes": list(self.resumes),
                     "run": run_params(self.args, last.get("total_tokens", 0)),
                     "log": self.lines + [self.current],
-                    "paused": self.paused, "saved": self.saved}
+                    "paused": self.paused, "saved": self.saved,
+                    "evals": list(self.evals)}
 
 
 def run(cmd: list[str]) -> str:
@@ -465,9 +475,9 @@ PAGE = r"""<!doctype html>
 <title>ANNI 555M</title>
 <style>
 :root { --bg:#f4f4f2; --surface:#fcfcfb; --ink:#0b0b0b; --ink2:#52514e; --line:#e2e1dc;
-  --series:#2a78d6; --trend:#d03b3b; --average:#2e9a55; --term:#1a1a19; --termink:#f0efec; }
+  --series:#2a78d6; --trend:#d03b3b; --average:#2e9a55; --val:#b8650a; --term:#1a1a19; --termink:#f0efec; }
 @media (prefers-color-scheme: dark) { :root { --bg:#111110; --surface:#1a1a19; --ink:#f0efec;
-  --ink2:#c3c2b7; --line:#33332f; --series:#3987e5; --trend:#e66767; --average:#52c47e; --term:#0d0d0c; } }
+  --ink2:#c3c2b7; --line:#33332f; --series:#3987e5; --trend:#e66767; --average:#52c47e; --val:#e59a3c; --term:#0d0d0c; } }
 * { box-sizing:border-box; }
 body { margin:0; padding:20px; background:var(--bg); color:var(--ink);
   font:15px/1.4 system-ui,sans-serif; }
@@ -530,6 +540,7 @@ nav a.on { color:var(--ink); font-weight:600; border-bottom-color:var(--series);
 <section class="card"><div id="params" class="params"></div></section>
 <section class="card"><h2 id="pct">Progress</h2><div class="bar"><i id="fill"></i></div></section>
 <section class="tiles">
+<div class="card tile"><b id="val">-</b><span id="valsay">held-out log perplexity (NLL per token)</span></div>
 <div class="card tile"><b id="nll">-</b><span>training loss (NLL)</span></div>
 <div class="card tile"><b id="speed">-</b><span>tokens per second</span></div>
 <div class="card tile"><b id="tflops">-</b><span>TFLOPS</span></div>
@@ -540,7 +551,7 @@ nav a.on { color:var(--ink); font-weight:600; border-bottom-color:var(--series);
 </section>
 <section class="card"><div class="head"><h2>Training loss by billions of tokens</h2>
 <div id="range" class="range"><button class="on">All</button><button data-h="10">10 h</button><button data-h="3">3 h</button><button data-h="1">1 h</button><button data-h="0.5">30 min</button><button data-h="0.3333">20 min</button><button data-h="0.1667">10 min</button><button data-h="0.0833">5 min</button></div></div>
-<div class="legend"><i style="background:var(--series)"></i>Loss<i style="background:var(--trend)"></i>Mean trend<span id="slope"></span><span id="avglabel" style="margin-left:12px" hidden><i style="background:var(--average)"></i>Moving average</span></div>
+<div class="legend"><i style="background:var(--series)"></i>Loss<i style="background:var(--val)"></i>Held-out, ±1 standard error<i style="background:var(--trend)"></i>Mean trend<span id="slope"></span><span id="avglabel" style="margin-left:12px" hidden><i style="background:var(--average)"></i>Moving average</span></div>
 <div id="chart" class="chart"><svg id="svg" role="img" aria-label="Training loss over tokens"></svg><div id="tip" class="tip"></div></div></section>
 <section class="card"><h2>When to test the model (rough estimates)</h2><div style="overflow-x:auto"><table class="steps">
 <thead><tr><th>Step</th><th>What to expect</th><th class="num">Tokens</th><th class="num">Expected NLL</th><th class="num">When</th><th class="num">Check</th></tr></thead>
@@ -559,7 +570,7 @@ nav a.on { color:var(--ink); font-weight:600; border-bottom-color:var(--series);
 const BASE = "", SNAPSHOT = null;
 const $ = id => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
-let pts = [], recent = [], resumes = [], testsSeen = "", history = {}, speed = 17000, hours = 0;
+let evals = [], pts = [], recent = [], resumes = [], testsSeen = "", history = {}, speed = 17000, hours = 0;
 const geos = {};
 const when = (t, opt) => new Date(t * 1000).toLocaleString("en-GB", opt || {day: "numeric", month: "short",
   hour: "2-digit", minute: "2-digit"});
@@ -607,6 +618,8 @@ function plot(id, data, zoom) {
   const last = data[data.length - 1][0], x0 = data[0][0],
     x1 = (zoom ? last : Math.max(last, ...resumes.map(r => r.tokens))) || 1; let y0 = Infinity, y1 = -Infinity;
   for (const p of data) { y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); }
+  const ev = evals.filter(e => e[0] >= x0 && e[0] <= x1);
+  for (const e of ev) { y0 = Math.min(y0, e[1] - e[2]); y1 = Math.max(y1, e[1] + e[2]); }
   if (zoom) { const pad = (y1 - y0) * 0.1 || 0.01; y0 -= pad; y1 += pad; } else { y0 = Math.floor(y0); y1 = Math.ceil(y1); }
   const X = v => L + (v - x0) / (x1 - x0 || 1) * (W - L - R), Y = v => T + (y1 - v) / (y1 - y0 || 1) * (H - T - B);
   for (const v of ticks(y0, y1, 5)) { svg.append(el("line", {x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: line}));
@@ -623,6 +636,10 @@ function plot(id, data, zoom) {
   for (const [path, color] of [[fit, "--trend"], ...(short() ? [[average(data), "--average"]] : [])])
     svg.append(el("path", {d: path.map(p => (p[2] ? "M" : "L") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1)).join(""),
       fill: "none", stroke: css.getPropertyValue(color), "stroke-width": 2, "stroke-linejoin": "round"}));
+  const vc = css.getPropertyValue("--val");
+  for (const e of ev) { const x = X(e[0]).toFixed(1);
+    svg.append(el("line", {x1: x, x2: x, y1: Y(e[1] - e[2]).toFixed(1), y2: Y(e[1] + e[2]).toFixed(1), stroke: vc, "stroke-width": 2}));
+    svg.append(el("circle", {cx: x, cy: Y(e[1]).toFixed(1), r: 3.5, fill: vc})); }
   const cross = el("line", {y1: T, y2: H - B, stroke: ink, visibility: "hidden"}),
     dot = el("circle", {r: 5, fill: ser, stroke: css.getPropertyValue("--surface"), "stroke-width": 2, visibility: "hidden"});
   svg.append(cross, dot); geos[id] = {X, Y, cross, dot, W, data};
@@ -712,8 +729,13 @@ function show(s, label) {
       $("tflops").textContent = p.tflops.toFixed(1); $("tokens").textContent = p.tokens.toLocaleString("en-US"); }
     if (g.total) { $("vram").textContent = (g.used / 1024).toFixed(1) + " / " + (g.total / 1024).toFixed(1) + " GiB";
       $("gpu").textContent = Math.round(g.util) + "%, " + Math.round(g.temp) + " °C"; }
+    const v = (s.evals || []).at(-1);
+    if (v) { $("val").textContent = v[1].toFixed(3) + " ± " + v[2].toFixed(3);
+      $("valsay").textContent = `held-out log perplexity: ppl ${v[1] > 20 ? "-" : Math.exp(v[1]).toFixed(1)}` +
+        (v[4] ? `, ${v[3] != null ? v[3].toFixed(3) + " bits/byte, " : ""}${v[4]} windows, at ${v[0].toFixed(2)} G tokens` : ""); }
     steps(s); controls(s);
     follow($("pane"), s.pane || "(no tmux session)"); follow($("log"), s.log.join("\n"));
+    if ((s.evals || []).length !== evals.length) { evals = s.evals || []; draw(); }
     if (s.points.length !== pts.length || s.resumes.length !== resumes.length ||
         s.recent.at(-1)?.[0] !== recent.at(-1)?.[0]) { pts = s.points; recent = s.recent; resumes = s.resumes; draw(); }
 }

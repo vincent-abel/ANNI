@@ -90,6 +90,7 @@ for one pass, about 23 days for 20B tokens. The real rate is unknown until measu
 ## Evaluation
 
 - Held-out NLL and bits per byte on the 555M run's validation files, at the same token counts as its `curve.csv` (up to its 77% point).
+- During the run: `--eval-windows 1024 --eval-every-tokens 100000000`, the log perplexity with its standard error and the bits per byte every 100M tokens (about 2 h, under 1% of the time), on the live dashboard ([Held-out eval](held-out-eval.md)).
 - HellaSwag at each test step, as in the 555M run.
 - Long-context NLL at 2048 after the decay.
 - Chat fine-tune afterwards, then `qbench/` and `taskbench/`.

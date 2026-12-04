@@ -42,6 +42,17 @@ void	lm_train_set_diverge_delta(double delta);
 */
 void	lm_train_set_ckpt_minutes(int minutes);
 void	lm_train_set_resume_pos(int window_pos);
+/*
+** Held-out eval every TOKENS tokens (counted from the start of the run, so
+** a resume keeps the schedule) on --eval-windows windows of the validation
+** file, spread evenly over it: the log perplexity with its standard error.
+** 0 keeps the probe at every 5% of the epoch.
+*/
+void	lm_train_set_eval_every_tokens(long tokens);
+/* Bytes per token of those windows, for bits per byte in the eval line. */
+void	lm_train_set_eval_bytes_per_token(double bytes);
+/* Index of eval window I of K in a file of NW windows (all if K >= NW). */
+int	lm_eval_window(int i, int k, int nw);
 /* Seed for the per-epoch window shuffle (from --seed). */
 void	lm_train_set_shuffle_seed(unsigned int seed);
 /* Fill order[0..nw) with the window order of absolute epoch epoch_num. */
