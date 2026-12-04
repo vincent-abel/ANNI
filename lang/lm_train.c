@@ -1,6 +1,10 @@
 /*
 **	Mini-batch corpus training for the LM
 */
+/* popen for the git commit in the run manifest. */
+#ifndef _WIN32
+# define _POSIX_C_SOURCE 200809L
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +12,8 @@
 #include <time.h>
 #ifdef _WIN32
 #include "ann_posix.h"
+#define popen	_popen
+#define pclose	_pclose
 #else
 #include <sys/time.h>
 #endif
@@ -69,6 +75,18 @@ static int g_warmup_steps;
 static int g_decay_steps;
 static int g_sched_from;
 static char g_decay_kind[16] = "none";
+/*
+** WSD (--lr-schedule wsd): the lr is a function of the tokens done since the
+** start of the run, so a resume lands on the same value whatever the step
+** counter of this process. Warmup steps become tokens through the tokens per
+** Adam step, which the corpus loop sets from B x accum x T.
+*/
+static long g_token_budget;	/* 0 = no budget */
+static double g_decay_frac = 0.15;
+static double g_lr_min;
+static long g_step_tokens = 1;
+static int g_budget_hit;	/* last run stopped on the token budget */
+static double g_dbg_lr;		/* lr shown in the -d progress line; 0 = none */
 static double g_grad_clip;
 static double g_weight_decay;
 static int g_tokens_per_step;
@@ -165,6 +183,76 @@ double lm_train_step_lr(double base_lr, int step)
 	return lr * 0.5 * (1.0 + cos(3.14159265358979323846 * p));
 }
 
+void lm_train_set_token_budget(long tokens)
+{
+	g_token_budget = tokens > 0 ? tokens : 0;
+}
+
+long lm_train_token_budget(void)
+{
+	return g_token_budget;
+}
+
+int lm_train_budget_reached(void)
+{
+	return g_budget_hit;
+}
+
+void lm_train_set_wsd(double decay_frac, double lr_min)
+{
+	g_decay_frac = (decay_frac >= 0.0 && decay_frac <= 1.0) ? decay_frac
+	    : 0.15;
+	g_lr_min = lr_min > 0.0 ? lr_min : 0.0;
+}
+
+void lm_train_set_step_tokens(long tokens)
+{
+	g_step_tokens = tokens > 0 ? tokens : 1;
+}
+
+int lm_train_sched_wsd(void)
+{
+	return strcmp(g_decay_kind, "wsd") == 0;
+}
+
+double lm_train_tokens_lr(double base_lr, long tokens)
+{
+	double lr;
+	double warm;
+	double start;
+	double p;
+	double d;
+
+	if (g_train_ctl && g_train_ctl->lr > 0.0)
+		return g_train_ctl->lr;
+	if (tokens < 0)
+		tokens = 0;
+	lr = base_lr;
+	/* Warmup: the step-based (step + 1) / warmup with step = tokens / S. */
+	warm = (double)g_warmup_steps * (double)g_step_tokens;
+	if (warm > 0.0 && (double)tokens < warm)
+		lr = base_lr * ((double)tokens + (double)g_step_tokens) / warm;
+	if (g_token_budget <= 0 || g_decay_frac <= 0.0)
+		return lr;
+	start = (double)g_token_budget * (1.0 - g_decay_frac);
+	if ((double)tokens < start)
+		return lr;
+	p = ((double)tokens - start) / ((double)g_token_budget - start);
+	if (p > 1.0)
+		p = 1.0;
+	d = g_lr_min + (base_lr - g_lr_min) * (1.0 - p);
+	/* A warmup that runs into the decay takes the lower of the two. */
+	return d < lr ? d : lr;
+}
+
+/* The lr of the next Adam step: WSD from tokens, else the step schedule. */
+static double train_sched_lr(double base_lr, int adam_t, long tokens)
+{
+	if (lm_train_sched_wsd())
+		return lm_train_tokens_lr(base_lr, tokens);
+	return lm_train_step_lr(base_lr, adam_t);
+}
+
 static void emit_progress(const train_progress *p)
 {
 	if (g_progress_fn)
@@ -238,7 +326,10 @@ static int train_control_point(lm *model, lm_adam *opt, const char *ckpt_path,
 		    && !g_train_ctl->save_now) {
 			if (p) {
 				p->event = TRAIN_EV_STEP;
-				p->lr = lm_train_step_lr(p->lr, p->adam_t);
+				/* WSD keeps the lr of the last step. */
+				if (!lm_train_sched_wsd())
+					p->lr = lm_train_step_lr(p->lr,
+					    p->adam_t);
 				emit_progress(p);
 			}
 			train_sleep_ms(50);
@@ -421,6 +512,9 @@ static void dbg_progress(int ep, int epochs, int done, int total,
 	if (tflops > 0.0 && (size_t)nline < sizeof(line))
 		nline += snprintf(line + nline, sizeof(line) - (size_t)nline,
 		    " ~%.2fTF", tflops);
+	if (g_dbg_lr > 0.0 && (size_t)nline < sizeof(line))
+		nline += snprintf(line + nline, sizeof(line) - (size_t)nline,
+		    " lr %.3g", g_dbg_lr);
 	fr = 0;
 	tot = 0;
 	{
@@ -1119,7 +1213,8 @@ static double train_eval_report(lm *model, const text_dataset *val, int k,
 */
 #define PROBE_B	8
 
-double lm_nll_windows(const lm *model, const text_dataset *ds, int max_windows)
+static double nll_windows_se(const lm *model, const text_dataset *ds,
+	int max_windows, double *se)
 {
 	pack_ctx tmp;
 	double v;
@@ -1134,10 +1229,389 @@ double lm_nll_windows(const lm *model, const text_dataset *ds, int max_windows)
 	b = lim < PROBE_B ? lim : PROBE_B;
 	if (b < 2 || ds->window < 2 || ds->window > LM_MAX_CTX
 	    || pack_ctx_init_once(&tmp, b, ds->window) != 0)
-		return nll_windows_seq(model, ds, max_windows, NULL);
-	v = probe_windows((lm *)model, ds, max_windows, &tmp, NULL);
+		return nll_windows_seq(model, ds, max_windows, se);
+	v = probe_windows((lm *)model, ds, max_windows, &tmp, se);
 	pack_ctx_free(&tmp);
 	return v;
+}
+
+double lm_nll_windows(const lm *model, const text_dataset *ds, int max_windows)
+{
+	return nll_windows_se(model, ds, max_windows, NULL);
+}
+
+double lm_eval_bytes_per_token(const lm *model, const text_dataset *ds, int k)
+{
+	int ids[LM_MAX_CTX];
+	char *out;
+	long bytes;
+	long tokens;
+	int nw;
+	int cap;
+	int n;
+	int w;
+	int i;
+
+	nw = ds ? text_dataset_n_windows(ds) : 0;
+	if (!model || nw <= 0)
+		return 0.0;
+	if (k <= 0 || k > nw)
+		k = nw;
+	cap = LM_MAX_CTX * 64 + 1;
+	out = malloc((size_t)cap);
+	if (!out)
+		return 0.0;
+	bytes = 0;
+	tokens = 0;
+	for (i = 0; i < k; i++) {
+		if (text_dataset_window(ds, lm_eval_window(i, k, nw), ids, &n)
+		    != 0)
+			break;
+		/* Byte or BPE vocabulary: the decoder returns the bytes. */
+		w = lm_decode(model, ids, n, out, cap);
+		if (w < 0)
+			continue;
+		bytes += w;
+		tokens += n;
+	}
+	free(out);
+	return tokens > 0 ? (double)bytes / (double)tokens : 0.0;
+}
+
+int lm_eval_dataset(const lm *model, const text_dataset *ds, int k,
+	lm_eval_result *r)
+{
+	int nw;
+
+	if (!model || !ds || !r)
+		return -1;
+	memset(r, 0, sizeof(*r));
+	nw = text_dataset_n_windows(ds);
+	if (nw <= 0)
+		return -1;
+	r->windows = k > 0 && k < nw ? k : nw;
+	r->file_windows = nw;
+	r->nll = nll_windows_se(model, ds, k, &r->se);
+	if (r->nll < 0.0)
+		return -1;
+	r->ppl = exp(r->nll);
+	r->bytes_per_token = lm_eval_bytes_per_token(model, ds, k);
+	r->bpb = r->bytes_per_token > 0.0
+	    ? r->nll / log(2.0) / r->bytes_per_token : -1.0;
+	return 0;
+}
+
+/* Write S as a JSON string (quotes included), escaping what JSON needs. */
+static void json_str(FILE *fp, const char *s)
+{
+	const unsigned char *p;
+
+	fputc('"', fp);
+	for (p = (const unsigned char *)(s ? s : ""); *p; p++) {
+		if (*p == '"' || *p == '\\')
+			fprintf(fp, "\\%c", *p);
+		else if (*p == '\n')
+			fputs("\\n", fp);
+		else if (*p == '\t')
+			fputs("\\t", fp);
+		else if (*p < 32)
+			fprintf(fp, "\\u%04x", *p);
+		else
+			fputc(*p, fp);
+	}
+	fputc('"', fp);
+}
+
+int lm_eval_run(const char *model_path, const char *const *data, int n_data,
+	int window, int k, const char *json_path, lm_eval_result *res)
+{
+	lm *model;
+	text_dataset *ds;
+	lm_eval_result r;
+	FILE *js;
+	int rc;
+	int i;
+
+	if (!model_path || !data || n_data <= 0)
+		return -1;
+	if (window < 2)
+		window = 64;
+	if (window > LM_MAX_CTX)
+		window = LM_MAX_CTX;
+	model = lm_load_any(model_path);
+	if (!model) {
+		fprintf(stderr, "lm eval: cannot load %s\n", model_path);
+		return -1;
+	}
+	js = NULL;
+	if (json_path) {
+		js = fopen(json_path, "a");
+		if (!js)
+			fprintf(stderr, "lm eval: cannot write %s\n", json_path);
+	}
+	if (js) {
+		fputs("{\"model\": ", js);
+		json_str(js, model_path);
+		fprintf(js, ", \"window\": %d, \"eval_windows\": %d, "
+		    "\"files\": [", window, k);
+	}
+	rc = 0;
+	for (i = 0; i < n_data; i++) {
+		/* Same windows as the training probe: stride = window. */
+		ds = text_dataset_load_tok(data[i], window, model->bpe);
+		if (ds)
+			text_dataset_set_stride(ds, window);
+		if (!ds || lm_eval_dataset(model, ds, k, &r) != 0) {
+			fprintf(stderr, "lm eval: cannot evaluate %s\n", data[i]);
+			text_dataset_free(&ds);
+			rc = -1;
+			continue;
+		}
+		text_dataset_free(&ds);
+		if (res)
+			res[i] = r;
+		printf("%s: val NLL %.4f +- %.4f (ppl %.2f", data[i], r.nll,
+		    r.se, r.ppl);
+		if (r.bpb > 0.0)
+			printf(", %.4f bits/byte", r.bpb);
+		printf(", %d windows)\n", r.windows);
+		if (js) {
+			fputs(i ? ", {\"path\": " : "{\"path\": ", js);
+			json_str(js, data[i]);
+			fprintf(js, ", \"nll\": %.6f, \"se\": %.6f, \"ppl\": %.4f, "
+			    "\"bytes_per_token\": %.6f, \"bits_per_byte\": %.6f, "
+			    "\"windows\": %d, \"file_windows\": %d}", r.nll,
+			    r.se, r.ppl, r.bytes_per_token, r.bpb, r.windows,
+			    r.file_windows);
+		}
+	}
+	if (js) {
+		fputs("]}\n", js);
+		fclose(js);
+	}
+	lm_free(&model);
+	return rc;
+}
+
+/* ---- Run manifest ------------------------------------------------------- */
+
+/* First line of a command's stdout, trimmed; "unknown" on failure. */
+static void manifest_cmd(const char *cmd, char *buf, size_t cap)
+{
+	FILE *fp;
+	size_t n;
+
+	buf[0] = '\0';
+	fp = popen(cmd, "r");
+	if (fp) {
+		if (!fgets(buf, (int)cap, fp))
+			buf[0] = '\0';
+		pclose(fp);
+	}
+	n = strlen(buf);
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'
+	    || buf[n - 1] == ' '))
+		buf[--n] = '\0';
+	if (!buf[0])
+		snprintf(buf, cap, "unknown");
+}
+
+static long manifest_file_size(const char *path)
+{
+	FILE *fp;
+	long n;
+
+	if (!path)
+		return -1;
+	fp = fopen(path, "rb");
+	if (!fp)
+		return -1;
+	n = fseek(fp, 0, SEEK_END) == 0 ? ftell(fp) : -1;
+	fclose(fp);
+	return n;
+}
+
+/*
+** Entries of the "starts" array of an existing manifest (between its
+** brackets), so a resume keeps the earlier starts. Caller frees; NULL when
+** the file is missing or has none.
+*/
+static char *manifest_prev_starts(const char *path)
+{
+	static const char key[] = "\"starts\": [";
+	FILE *fp;
+	char *buf;
+	char *a;
+	char *b;
+	long n;
+
+	fp = fopen(path, "rb");
+	if (!fp)
+		return NULL;
+	buf = NULL;
+	n = fseek(fp, 0, SEEK_END) == 0 ? ftell(fp) : -1;
+	if (n > 0 && fseek(fp, 0, SEEK_SET) == 0)
+		buf = malloc((size_t)n + 1);
+	if (buf && fread(buf, 1, (size_t)n, fp) != (size_t)n) {
+		free(buf);
+		buf = NULL;
+	}
+	fclose(fp);
+	if (!buf)
+		return NULL;
+	buf[n] = '\0';
+	a = strstr(buf, key);
+	b = a ? strstr(a, "\n\t]") : NULL;
+	if (!a || !b) {
+		free(buf);
+		return NULL;
+	}
+	a += sizeof(key) - 1;
+	*b = '\0';
+	memmove(buf, a, strlen(a) + 1);
+	if (!strchr(buf, '{')) {
+		free(buf);
+		return NULL;
+	}
+	return buf;
+}
+
+static void manifest_data(FILE *fp, const char *key, const char *path)
+{
+	fprintf(fp, "\t\"%s\": ", key);
+	if (!path) {
+		fputs("null,\n", fp);
+		return;
+	}
+	fputs("{\"path\": ", fp);
+	json_str(fp, path);
+	fprintf(fp, ", \"bytes\": %ld},\n", manifest_file_size(path));
+}
+
+int lm_train_write_manifest(const char *ckpt_path, const lm_run_manifest *m)
+{
+	char path[1024];
+	char tmp[1040];
+	char git[128];
+	char when[64];
+	char *prev;
+	char *cmd;
+	size_t len;
+	time_t now;
+	struct tm *tm;
+	FILE *fp;
+	int i;
+
+	if (!ckpt_path || !m)
+		return -1;
+	if (snprintf(path, sizeof(path), "%s.manifest.json", ckpt_path)
+	    >= (int)sizeof(path))
+		return -1;
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	manifest_cmd("git rev-parse HEAD 2>/dev/null", git, sizeof(git));
+	now = time(NULL);
+	tm = gmtime(&now);
+	if (!tm || !strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", tm))
+		snprintf(when, sizeof(when), "unknown");
+	/* The command line as one string, arguments separated by spaces. */
+	len = 1;
+	for (i = 0; i < m->argc; i++)
+		len += strlen(m->argv[i] ? m->argv[i] : "") + 1;
+	cmd = malloc(len);
+	if (!cmd)
+		return -1;
+	cmd[0] = '\0';
+	for (i = 0; i < m->argc; i++) {
+		if (i)
+			strcat(cmd, " ");
+		strcat(cmd, m->argv[i] ? m->argv[i] : "");
+	}
+	prev = m->resume ? manifest_prev_starts(path) : NULL;
+	fp = fopen(tmp, "w");
+	if (!fp) {
+		free(prev);
+		free(cmd);
+		return -1;
+	}
+	fputs("{\n\t\"checkpoint\": ", fp);
+	json_str(fp, ckpt_path);
+	fputs(",\n\t\"git_commit\": ", fp);
+	json_str(fp, git);
+	fputs(",\n\t\"build\": {\"backend\": ", fp);
+	json_str(fp, gpu_backend_name());
+	fputs(", \"flags\": ", fp);
+#ifdef ANN_BUILD_FLAGS
+	json_str(fp, ANN_BUILD_FLAGS);
+#else
+	json_str(fp, "unknown");
+#endif
+	fputs("},\n\t\"command\": ", fp);
+	json_str(fp, cmd);
+	fputs(",\n\t\"argv\": [", fp);
+	for (i = 0; i < m->argc; i++) {
+		if (i)
+			fputs(", ", fp);
+		json_str(fp, m->argv[i]);
+	}
+	fprintf(fp, "],\n\t\"shape\": {\"d_model\": %d, \"n_heads\": %d, "
+	    "\"d_ff\": %d, \"n_blocks\": %d, \"vocab\": %d, \"window\": %d},\n",
+	    LM_D_MODEL, LM_N_HEADS, LM_D_FF, LM_N_BLOCKS, m->vocab_size,
+	    m->window);
+	fprintf(fp, "\t\"arch\": {\"rmsnorm\": %d, \"swiglu\": %d, \"rope\": %d, "
+	    "\"qk_norm\": %d, \"final_norm\": %d, \"rope_theta\": %.1f},\n",
+	    lm_arch_cur.rmsnorm, lm_arch_cur.swiglu, lm_arch_cur.rope,
+	    lm_arch_cur.qk_norm, lm_arch_cur.final_norm,
+	    (double)lm_arch_cur.rope_theta);
+	fprintf(fp, "\t\"z_loss\": %.6g,\n", lm_z_loss());
+	fprintf(fp, "\t\"optimizer\": {\"lr\": %.6g, \"beta1\": %.6g, "
+	    "\"beta2\": %.6g, \"eps\": %.6g, \"weight_decay\": %.6g, "
+	    "\"grad_clip\": %.6g, \"muon\": %d, \"bf16_master\": %d, "
+	    "\"batch\": %d, \"grad_accum\": %d, \"tokens_per_step\": %d},\n",
+	    m->lr, m->beta1, m->beta2, m->eps, g_weight_decay, g_grad_clip,
+	    m->muon, m->bf16_master, m->batch, g_grad_accum,
+	    g_tokens_per_step);
+	manifest_data(fp, "data", m->data);
+	manifest_data(fp, "val_data", m->val_data);
+	fprintf(fp, "\t\"schedule\": {\"kind\": ");
+	json_str(fp, g_decay_kind);
+	fprintf(fp, ", \"token_budget\": %ld, \"warmup_steps\": %d, "
+	    "\"decay_steps\": %d, \"decay_frac\": %.6g, \"lr_min\": %.6g, "
+	    "\"sched_from\": %d, \"epochs\": %d, \"seed\": %d, "
+	    "\"eval_every_tokens\": %ld, \"eval_windows\": %d},\n",
+	    g_token_budget, g_warmup_steps, g_decay_steps, g_decay_frac,
+	    g_lr_min, g_sched_from, m->epochs, m->seed, g_eval_every_tokens,
+	    m->eval_windows);
+	fputs("\t\"started_at\": ", fp);
+	json_str(fp, when);
+	fputs(",\n\t\"resume\": ", fp);
+	if (m->resume)
+		json_str(fp, m->resume);
+	else
+		fputs("null", fp);
+	fputs(",\n\t\"starts\": [", fp);
+	if (prev)
+		fprintf(fp, "%s,", prev);
+	fputs("\n\t\t{\"started_at\": ", fp);
+	json_str(fp, when);
+	fputs(", \"git_commit\": ", fp);
+	json_str(fp, git);
+	fputs(", \"command\": ", fp);
+	json_str(fp, cmd);
+	fputs(", \"resume\": ", fp);
+	if (m->resume)
+		json_str(fp, m->resume);
+	else
+		fputs("null", fp);
+	fprintf(fp, ", \"epoch\": %d, \"window\": %d, \"adam_t\": %d, "
+	    "\"tokens_done\": %ld}\n\t]\n}\n", m->prev_epoch, m->prev_step,
+	    m->adam_t, m->tokens_done);
+	free(prev);
+	free(cmd);
+	if (fclose(fp) != 0 || rename(tmp, path) != 0) {
+		remove(tmp);
+		return -1;
+	}
+	return 0;
 }
 
 double lm_train_corpus(lm *model, text_dataset *ds, lm_adam *opt,
@@ -1163,6 +1637,7 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 	int done_steps;
 	long tokens_done;
 	long eval_mark = -1;	/* last eval multiple of g_eval_every_tokens */
+	long at_now = 0;	/* tokens since the start of the run */
 	int epoch_num;
 	int *order;
 	int j;
@@ -1203,6 +1678,11 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 	}
 	for (j = 0; j < nw; j++)
 		order[j] = j;
+	/* WSD warmup is in steps of this many tokens (pack_ctx_init set B). */
+	lm_train_set_step_tokens((long)batch_size * (long)g_grad_accum
+	    * (long)ds->window);
+	g_budget_hit = 0;
+	g_dbg_lr = 0.0;
 	mat_try_pin(model->dw_head);
 	lm_weights_to_device(model);	/* G1: twins in sync for the whole run */
 	lm_adam_invalidate(opt);	/* A1: re-read weights into d_param once */
@@ -1306,7 +1786,16 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 				double step_lr;
 				double elapsed;
 				int ctl;
+				/* Tokens since the start of the run (survives a resume). */
+				long at0 = ((long)(epoch_base + ep) * nw + idx)
+				    * (long)ds->window;
 
+				at_now = at0;
+				if (g_token_budget > 0 && at0 >= g_token_budget) {
+					g_budget_hit = 1;
+					quit = 1;
+					break;
+				}
 				tp.epoch = ep;
 				tp.epoch_done = idx;
 				tp.done_steps = done_steps;
@@ -1314,7 +1803,7 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 				tp.nll = last;
 				tp.win_nll = win;
 				tp.val_nll = val ? win : -1.0;
-				tp.lr = lm_train_step_lr(lr, opt->t);
+				tp.lr = train_sched_lr(lr, opt->t, at0);
 				tp.adam_t = opt->t;
 				elapsed = wall_sec() - t0;
 				tp.elapsed_sec = elapsed;
@@ -1451,7 +1940,8 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 				** A1: Adam gathers device-authoritative dW D2D and
 				** leaves weights device-authoritative.
 				*/
-				step_lr = lm_train_step_lr(lr, opt->t);
+				step_lr = train_sched_lr(lr, opt->t, at0);
+				g_dbg_lr = step_lr;
 				opt->weight_decay = g_weight_decay;
 				opt->grad_clip = g_grad_clip;
 				{
@@ -1561,7 +2051,8 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 			** which would mark the epoch done.
 			*/
 			if (quit && idx < nw) {
-				g_train_stopped = 1;
+				/* The budget is a clean end, not a stop to resume. */
+				g_train_stopped = !g_budget_hit;
 				if (ckpt_path && lm_save_checkpoint(model, opt,
 				    epoch_base + ep, idx, ckpt_path) != 0) {
 					dbg_stamp("stop: checkpoint save failed");
@@ -1571,8 +2062,10 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 					pack_ctx_free(&pk);
 					return -1.0;
 				}
-				snprintf(msg, sizeof(msg), "stopped on request; saved "
+				snprintf(msg, sizeof(msg), "%s; saved "
 				    "checkpoint %s (epoch %d, window %d/%d)",
+				    g_budget_hit ? "token budget reached"
+				    : "stopped on request",
 				    ckpt_path ? ckpt_path : "(none)",
 				    epoch_base + ep + 1, idx, nw);
 				if (g_progress_fn) {
@@ -1641,7 +2134,7 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 			tp.nll = last;
 			tp.win_nll = win;
 			tp.val_nll = val ? win : -1.0;
-			tp.lr = lm_train_step_lr(lr, opt->t);
+			tp.lr = train_sched_lr(lr, opt->t, at_now);
 			tp.adam_t = opt->t;
 			tp.elapsed_sec = wall_sec() - t0;
 			tp.ms_tok = (tokens_done > 0 && tp.elapsed_sec > 0.0)
@@ -1714,7 +2207,7 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 		tp.tokens_done = tokens_done;
 		tp.nll = last;
 		tp.win_nll = win;
-		tp.lr = lm_train_step_lr(lr, opt->t);
+		tp.lr = train_sched_lr(lr, opt->t, at_now);
 		tp.batch = batch_size;
 		tp.grad_accum = g_grad_accum;
 		tp.ckpt_path = ckpt_path;

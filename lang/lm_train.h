@@ -27,6 +27,25 @@ void	lm_train_set_lr_schedule(int warmup_steps, int decay_steps,
 void	lm_train_set_lr_sched_from(int from);
 /* Learning rate of Adam step `step` under the schedule above. */
 double	lm_train_step_lr(double base_lr, int step);
+/*
+** R1B7 token budget and warmup-stable-decay. kind "wsd" in
+** lm_train_set_lr_schedule selects it: the lr rises linearly over the warmup
+** steps, stays at the base lr, then falls linearly to lr_min over the last
+** decay_frac of the token budget. It is a function of the tokens done since
+** the start of the run (epochs done x windows + window, x T), not of the
+** step counter of this process, so a resume lands on the same lr. With a
+** budget, lm_train_corpus* stop cleanly there with a checkpoint.
+*/
+void	lm_train_set_token_budget(long tokens);	/* 0 = none */
+long	lm_train_token_budget(void);
+/* 1 when the last corpus run ended on the token budget. */
+int	lm_train_budget_reached(void);
+void	lm_train_set_wsd(double decay_frac, double lr_min);	/* 0.15, 0 */
+/* Tokens per Adam step (B x accum x T); the corpus loop sets it. */
+void	lm_train_set_step_tokens(long tokens);
+int	lm_train_sched_wsd(void);
+/* WSD learning rate after `tokens` tokens of the run. */
+double	lm_train_tokens_lr(double base_lr, long tokens);
 void	lm_train_set_grad_clip(double max_norm);	/* 0 = off */
 void	lm_train_set_weight_decay(double wd);		/* AdamW-style; 0 = off */
 /* E9: if >0, derive grad_accum from B*T so each Adam ≈ this many tokens. */
@@ -105,6 +124,68 @@ double	lm_nll_stream(const lm *model, text_stream *st, int max_windows);
 /* Mean NLL over training windows; max_windows<=0 means all. */
 double	lm_nll_windows(const lm *model, const text_dataset *ds,
 		int max_windows);
+
+/*
+** R1B8 held-out eval (anni lm eval): the training probe on K windows spread
+** over a file (lm_eval_window), mean NLL per token with its standard error,
+** perplexity and bits per byte (bytes per token from decoding the same
+** windows with the model's vocabulary).
+*/
+typedef struct	lm_eval_result {
+	double	nll;
+	double	se;
+	double	ppl;
+	double	bytes_per_token;	/* 0 = unknown */
+	double	bpb;			/* -1 = unknown */
+	int	windows;
+	int	file_windows;
+} lm_eval_result;
+
+/* Bytes per token of eval windows 0..k-1 of ds (0 when unknown). */
+double	lm_eval_bytes_per_token(const lm *model, const text_dataset *ds, int k);
+int	lm_eval_dataset(const lm *model, const text_dataset *ds, int k,
+		lm_eval_result *r);
+/*
+** Load model_path (weights or checkpoint), evaluate each data file (windows
+** of `window` tokens, stride window), print one line per file and, when
+** json_path is set, append one JSON line there. res (may be NULL) gets
+** n_data results. Returns 0, or -1 when a file or the model failed.
+*/
+int	lm_eval_run(const char *model_path, const char *const *data,
+		int n_data, int window, int k, const char *json_path,
+		lm_eval_result *res);
+
+/*
+** R1B8 run manifest: CKPT.manifest.json next to the checkpoint, written at
+** the start of lm train. Values set through the lm_train_set_* calls (clip,
+** weight decay, schedule, budget, eval) come from those; the rest from here.
+** On a resume the earlier entries of "starts" are kept and one is added.
+*/
+typedef struct	lm_run_manifest {
+	int		argc;
+	char		**argv;
+	const char	*data;
+	const char	*val_data;
+	const char	*resume;	/* NULL = fresh run */
+	int		prev_epoch;
+	int		prev_step;
+	int		adam_t;
+	long		tokens_done;
+	int		vocab_size;
+	int		window;
+	int		batch;		/* 0 = auto */
+	int		epochs;
+	int		seed;
+	int		eval_windows;
+	double		lr;
+	double		beta1;
+	double		beta2;
+	double		eps;
+	int		muon;
+	int		bf16_master;
+} lm_run_manifest;
+
+int	lm_train_write_manifest(const char *ckpt_path, const lm_run_manifest *m);
 
 /*
 ** lm bench step: one timed full train step on a fixed packed batch.

@@ -139,38 +139,55 @@ static void train_signals_install(void)
 ** Bytes per token of the held-out eval windows (the K windows of
 ** lm_eval_window), so the eval line can give bits per byte.
 */
-static void eval_set_bytes(const text_dataset *val, const bpe *tok, int k)
+static void eval_set_bytes(const text_dataset *val, const lm *model, int k)
 {
-	int ids[LM_MAX_CTX];
-	char *out;
-	long bytes;
-	long tokens;
-	int nw;
-	int cap;
+	lm_train_set_eval_bytes_per_token(lm_eval_bytes_per_token(model, val,
+	    k));
+}
+
+/*
+** anni lm eval --model CKPT --val-data A.bin [--val-data2 B.bin ...]
+** [--eval-windows K] [--window T] [--json PATH]: the training's held-out
+** probe on a saved model, one line per file. Every flag that starts with
+** --val-data names a file.
+*/
+static int run_lm_eval(int argc, char **argv)
+{
+	const char **files;
+	const char *model;
 	int n;
 	int i;
+	int rc;
 
-	nw = text_dataset_n_windows(val);
-	if (!tok || nw <= 0)
-		return;
-	if (k <= 0 || k > nw)
-		k = nw;
-	cap = LM_MAX_CTX * 64 + 1;
-	out = malloc((size_t)cap);
-	if (!out)
-		return;
-	bytes = 0;
-	tokens = 0;
-	for (i = 0; i < k; i++) {
-		if (text_dataset_window(val, lm_eval_window(i, k, nw), ids, &n)
-		    != 0)
-			break;
-		bytes += bpe_decode(tok, ids, n, out, cap);
-		tokens += n;
+	model = arg_value(argc, argv, "--model", NULL);
+	files = malloc((size_t)argc * sizeof(*files));
+	if (!files)
+		return 1;
+	n = 0;
+	for (i = 3; i < argc - 1; i++)
+		if (strncmp(argv[i], "--val-data", 10) == 0)
+			files[n++] = argv[++i];
+	if (!model || n == 0) {
+		fprintf(stderr, "usage: anni lm eval --model CKPT --val-data "
+		    "IDS.bin [--val-data2 ...] [--eval-windows K] [--window T] "
+		    "[--json PATH]\n");
+		free(files);
+		return 1;
 	}
-	free(out);
-	if (tokens > 0)
-		lm_train_set_eval_bytes_per_token((double)bytes / (double)tokens);
+	rc = lm_eval_run(model, files, n,
+	    atoi(arg_value(argc, argv, "--window", "64")),
+	    atoi(arg_value(argc, argv, "--eval-windows", "32")),
+	    arg_value(argc, argv, "--json", NULL), NULL);
+	free(files);
+	return rc == 0 ? 0 : 1;
+}
+
+/* CKPT.manifest.json: what this run is, for reproducing it later. */
+static void train_manifest(const char *out, const lm_run_manifest *mf)
+{
+	if (lm_train_write_manifest(out, mf) != 0)
+		fprintf(stderr, "lm train: warning: cannot write "
+		    "%s.manifest.json\n", out);
 }
 
 static int run_lm_train_core(int argc, char **argv, int use_tower)
@@ -228,6 +245,11 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 	text_stream *tstream;
 	text_stream *vstream;
 	double val_nll;
+	long token_budget;
+	int muon;
+	int bf16_master;
+	const char *lr_sched;
+	lm_run_manifest mf;
 
 	if (!use_tower)
 		train_signals_install();
@@ -304,6 +326,24 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 		double wd = atof(arg_value(argc, argv, "--weight-decay", "0"));
 		int tps = atoi(arg_value(argc, argv, "--tokens-per-step", "0"));
 
+		/* --lr-schedule wsd|cosine|linear|none overrides --lr-decay. */
+		lr_sched = arg_value(argc, argv, "--lr-schedule", NULL);
+		if (lr_sched && !arg_eq(lr_sched, "wsd")
+		    && !arg_eq(lr_sched, "cosine") && !arg_eq(lr_sched, "linear")
+		    && !arg_eq(lr_sched, "none")) {
+			fprintf(stderr, "lm train: --lr-schedule takes wsd, "
+			    "cosine, linear or none\n");
+			return 1;
+		}
+		if (lr_sched)
+			dk = lr_sched;
+		token_budget = atol(arg_value(argc, argv, "--token-budget", "0"));
+		if (arg_eq(dk, "wsd") && token_budget <= 0)
+			fprintf(stderr, "lm train: warning: --lr-schedule wsd "
+			    "without --token-budget never decays\n");
+		lm_train_set_token_budget(token_budget);
+		lm_train_set_wsd(atof(arg_value(argc, argv, "--decay-frac",
+		    "0.15")), atof(arg_value(argc, argv, "--lr-min", "0")));
 		lm_train_set_lr_schedule(warm, decay, dk);
 		lm_train_set_lr_sched_from(atoi(arg_value(argc, argv,
 		    "--lr-sched-from", "0")));
@@ -343,6 +383,22 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 			lm_train_set_act_checkpoint(1);
 		if (arg_flag(argc, argv, NULL, "--adam-offload"))
 			lm_train_set_adam_offload(1);
+	}
+	/* Owed to the optimizer worker (R1B): built only with its lm_adam.h. */
+	muon = arg_flag(argc, argv, NULL, "--muon");
+	bf16_master = arg_flag(argc, argv, NULL, "--bf16-master");
+#ifndef LM_ADAM_HAS_R1B
+	if (muon || bf16_master) {
+		fprintf(stderr, "lm train: %s not built in\n",
+		    muon ? "--muon" : "--bf16-master");
+		return 1;
+	}
+#endif
+	/* The budget and WSD count tokens by epoch and window: corpus only. */
+	if (stream && (token_budget > 0 || lm_train_sched_wsd())) {
+		fprintf(stderr, "lm train: --token-budget and --lr-schedule wsd "
+		    "need the corpus loader (not --stream)\n");
+		return 1;
 	}
 	if (lr <= 0.0)
 		lr = 0.001;
@@ -517,6 +573,12 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 	/* LM pretraining is steadier with beta2 0.95 than Adam's 0.999. */
 	if (opt && arg_value(argc, argv, "--adam-beta2", NULL))
 		opt->beta2 = atof(arg_value(argc, argv, "--adam-beta2", "0.999"));
+#ifdef LM_ADAM_HAS_R1B
+	if (opt && muon)
+		lm_adam_set_muon(opt, 1);
+	if (opt && bf16_master)
+		lm_adam_set_bf16_master(opt, 1);
+#endif
 	train_dbg(debug, "loading dataset / tokenizing");
 	if (model && opt && stream) {
 		tstream = text_stream_open(data, window, model->bpe,
@@ -545,7 +607,7 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 			text_dataset_free(&ds);
 		} else {
 			text_dataset_set_stride(val_ds, window);
-			eval_set_bytes(val_ds, model->bpe, eval_windows);
+			eval_set_bytes(val_ds, model, eval_windows);
 		}
 	}
 	if (!model || !opt || (stream ? !tstream : !ds)) {
@@ -596,12 +658,35 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 		}
 		tower_on = 1;
 	}
+	memset(&mf, 0, sizeof(mf));
+	mf.argc = argc;
+	mf.argv = argv;
+	mf.data = data;
+	mf.val_data = use_split ? NULL : val_data;
+	mf.resume = resume;
+	mf.prev_epoch = prev_epoch;
+	mf.prev_step = prev_step;
+	mf.adam_t = opt->t;
+	mf.vocab_size = model->vocab_size;
+	mf.window = window;
+	mf.batch = batch;
+	mf.epochs = epochs;
+	mf.seed = seed;
+	mf.eval_windows = eval_windows;
+	mf.lr = lr;
+	mf.beta1 = opt->beta1;
+	mf.beta2 = opt->beta2;
+	mf.eps = opt->eps;
+	mf.muon = muon;
+	mf.bf16_master = bf16_master;
 	if (stream) {
 		snprintf(msg, sizeof(msg),
 		    "streaming: window=%d stride=%d shuffle_buf=%d",
 		    window, text_stream_stride(tstream), shuffle_buf);
 		train_dbg(debug, msg);
 		total_epochs = prev_epoch + epochs;
+		mf.tokens_done = -1;	/* a stream does not count by window */
+		train_manifest(out, &mf);
 		loss = lm_train_stream(model, tstream, opt, epochs, batch, lr,
 		    debug, out, prev_epoch, eval_every, eval_windows, vstream);
 	} else {
@@ -624,10 +709,22 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 			return 1;
 		}
 		train_dbg(debug, "running mini-batch corpus training");
+		/* A budget without --epochs: enough epochs to reach it. */
+		if (token_budget > 0 && !arg_value(argc, argv, "--epochs", NULL)) {
+			long per = (long)nw * (long)window;
+
+			epochs = (int)((token_budget + per - 1) / per) - prev_epoch;
+			if (epochs < 1)
+				epochs = 1;
+		}
 		total_epochs = prev_epoch + epochs;
 		lm_train_set_shuffle_seed((unsigned int)seed);
 		/* A mid-epoch checkpoint stores the window it reached. */
 		lm_train_set_resume_pos(prev_step);
+		mf.epochs = epochs;
+		mf.tokens_done = ((long)prev_epoch * nw + prev_step)
+		    * (long)window;
+		train_manifest(out, &mf);
 		loss = lm_train_corpus_val(model, ds, opt, epochs, batch, lr,
 		    debug, out, prev_epoch, eval_every, eval_windows, val_ds);
 	}
@@ -647,6 +744,8 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 		rc = 3;
 		goto done;
 	}
+	if (lm_train_budget_reached())
+		printf("LM token budget %ld reached\n", token_budget);
 	printf("LM train NLL %.4f\n", loss);
 	if (eval_every > 0) {
 		if (vstream) {
@@ -1445,6 +1544,8 @@ static int run_lm(int argc, char **argv)
 		return run_lm_tower(argc, argv);
 	if (argc >= 3 && arg_eq(argv[2], "info"))
 		return run_lm_info(argc, argv);
+	if (argc >= 3 && arg_eq(argv[2], "eval"))
+		return run_lm_eval(argc, argv);
 	if (argc >= 3 && arg_eq(argv[2], "generate"))
 		return run_lm_generate(argc, argv);
 	if (argc >= 3 && arg_eq(argv[2], "hellaswag"))
@@ -1540,6 +1641,13 @@ int main(int argc, char *argv[])
 		printf("                 [--batch N|auto] [--grad-accum K] [--vram-frac F]\n");
 		printf("                 [--seed N] [--eval-every N] [--eval-every-tokens N]\n");
 		printf("                 [--eval-windows M] [-y|--force] [-d|--debug]\n");
+		printf("                 [--token-budget N] [--lr-schedule wsd|cosine|linear|none]\n");
+		printf("                 [--lr-warmup STEPS] [--decay-frac F] [--lr-min LR]\n");
+		printf("                 (wsd: warmup, constant, linear decay to --lr-min over\n");
+		printf("                 the last F (0.15) of the budget; from tokens, so a\n");
+		printf("                 resume keeps it; the run stops at the budget)\n");
+		printf("                 [--muon] [--bf16-master]   (optimizer, if built in)\n");
+		printf("                 (writes OUT.manifest.json: commit, command, config)\n");
 		printf("                 [--vocab PATH] [--tokenizer byte|bpe] [--vocab-size N]\n");
 		printf("                 [--bpe-max-bytes N] [--val-frac F] [--split doc|offset]\n");
 		printf("                 [--split-seed N] [--stream] [--shuffle-buf N] [--stride N]\n");
@@ -1550,6 +1658,9 @@ int main(int argc, char *argv[])
 		printf("       ./anni lm tower inspect --model PATH [--prompt TEXT]\n");
 		printf("                 [--data PATH] [--eval-windows M] [--window N]\n");
 		printf("       ./anni lm info --model PATH [--prompt TEXT] [--data PATH]\n");
+		printf("       ./anni lm eval --model CKPT --val-data IDS.bin [--val-data2 IDS.bin ...]\n");
+		printf("                 [--eval-windows K] [--window T] [--json PATH]\n");
+		printf("                 (held-out NLL +- SE, ppl, bits/byte per file)\n");
 		printf("       ./anni lm merge --out OUT.bin a.bin b.bin [c.bin ...]\n");
 		printf("       ./anni lm generate --model model.bin --prompt hello\n");
 		printf("                 [--tokens N] [--temperature T] [--top-k K] [--top-p P]\n");
