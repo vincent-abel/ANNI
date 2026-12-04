@@ -519,20 +519,20 @@ What ChatGPT-class systems need **in code**, ordered so each section can ship as
 
 **Honest ceiling:** Stage 3 is the *code surface* of a ChatGPT-like system. Matching closed product quality also needs enormous compute and proprietary data — out of scope for checkboxes, but every checkbox above is implementable in this C stack.
 
-### Dream updates: learning after training
+### Dream updates: learning from failure
 
-The model changes its own weights after training: per request on a throwaway adapter, and offline in a gated "night" that replays the day, into an adapter or merged into the weights themselves. Repeated on its own output, it is a slow, checked form of recursive self-improvement. Design: [docs/dream-updates.md](docs/dream-updates.md).
+The model keeps learning in its own weights. By day it logs every episode with an outside verdict (tests, tool errors, user corrections); at night it retries its failures until a check passes and trains **all** its weights on what it found, with replay and a tie to the previous night's model so it does not forget. A gate keeps the night only if the failures now pass and nothing else regressed. Each night starts from the last: a slow, checked form of recursive self-improvement. Design: [docs/dream-updates.md](docs/dream-updates.md).
 
-- [ ] **DRM1** LoRA-style adapters on chosen matrices: train, save, load, merge into the base, delete
-- [ ] **DRM2** Test-time training: a few steps on the current context into a fresh adapter, answer, discard
-- [ ] **DRM3** Episode log: sessions, corrections and test or tool results, kept local, readable and deletable by the user
-- [ ] **DRM4** Dream generation: the model turns episodes into training examples; only examples an outside check confirms (code runs, tests pass, matches a correction) are kept
-- [ ] **DRM5** Night update: dreams + pretraining replay + KL to the base model, into the adapter
-- [ ] **DRM6** Gate: held-out bits per byte, HellaSwag, `qbench/`, `taskbench/` must not regress and a probe built from the episodes must improve, else roll back; every night logged
-- [ ] **DRM7** Repeated nights (the self-improvement loop): periodic merge into a new base, held-out sets the dreams never read, refreshed over time
-- [ ] **DRM8** Fast-weight memory layer (Titans / TTT-layer style) that learns the context in the forward pass
-- [ ] **DRM9** Merge into the weights by weight editing, no loss gradient: keys and target values from forward passes with and without the context, a closed-form least-squares write into the FFN output matrices of a few blocks that preserves ordinary-text outputs (MEMIT / AlphaEdit style), per-night snapshot for rollback; builds on `scripts/lm_edit.c` (**TALK7**). Falls back to a gradient adapter, then a fold, for skills the gate rejects
-- [ ] **DRM10** Context consolidation (Cortex-style): imagined future questions answered with the context, distilled into a delta so the gain stays without the context; several deltas combined by weighted sum, gated together
+- [ ] **DRM1** Full-weight night update: every weight trains, KL to the previous night's model, pretraining replay, optimizer state saved between nights, the last N nights kept for rollback (needs **R1B5**, **R1B6** to fit at 1B)
+- [ ] **DRM2** Episode log with outcomes: prompt, context, answer and an outside verdict (tests, build, tool errors, user correction), kept local, readable and deletable by the user; the model cannot write to it or to the checks
+- [ ] **DRM3** Night retries: each failure retried k times with the error or correction in context, and without it; task variants with their own checks
+- [ ] **DRM4** Learning from found successes: train on the successful attempt as the answer to the original prompt, without the hint (expert iteration / STaR)
+- [ ] **DRM5** Failure vs fix: DPO on failed vs fixed answers (**ALN3**), GRPO over scored retries with partial credit (**ALN4**); a still-failing list carried to the next nights
+- [ ] **DRM6** Gate: the night's failures pass without hints, held-out variants transfer, bits per byte / HellaSwag / `qbench/` / `taskbench/` within tolerance, a fixed baseline against the original model to catch slow drift; else roll back; every night logged
+- [ ] **DRM7** Context consolidation (Cortex-style): imagined future questions answered with the context, distilled into the weights so the gain stays without the context
+- [ ] **DRM8** Gradient-free edit for plain facts: keys and targets from forward passes with and without the context, a closed-form write into the FFN output matrices (MEMIT / AlphaEdit style), seconds instead of a night; builds on `scripts/lm_edit.c` (**TALK7**); skills go to the night
+- [ ] **DRM9** Test-time training per request: a few steps on the current context into a throwaway adapter (a full weight copy per request does not fit), answer, discard
+- [ ] **DRM10** Fast-weight memory layer (Titans / TTT-layer style) that learns the context in the forward pass
 
 ## Target
 
