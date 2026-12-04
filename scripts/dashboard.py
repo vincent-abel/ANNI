@@ -45,8 +45,40 @@ CURVE_EVERY = 10 * 131072	# tokens between rows, 10 steps of the run
 # A resume seeds the trainer's loss average with the loss of the first tokens
 # of the dataset, far above the real one; 5 time constants of that average.
 RESUME_SETTLE = 13_000_000
-D_MODEL, D_FF, N_BLOCKS, VOCAB = 1536, 6272, 14, 100000
-N_HEADS, MAX_CTX = 24, 2048
+# The 555M run's shape and recipe; a run with a manifest (OUT.manifest.json,
+# found from the "out=" of the trainer's params line) replaces them.
+RUN = {"d": 1536, "f": 6272, "blocks": 14, "vocab": 100000, "heads": 24,
+       "ctx": 2048, "swiglu": False, "final_norm": False,
+       "schedule": "warmup 1,000, cosine", "optimizer": "Adam",
+       "adam": "beta2 0.95, weight decay 0.1", "clip": "1.0"}
+OUT_ARG = re.compile(rb" out=(\S+)")
+
+
+def load_manifest(out: str) -> None:
+    """Take the shape and recipe of the run from its manifest, if it has one."""
+    path = ROOT / (out + ".manifest.json")
+    try:
+        m = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    sh, arch, opt, sch = (m.get(k, {}) for k in ("shape", "arch", "optimizer", "schedule"))
+    RUN.update(d=sh.get("d_model", RUN["d"]), f=sh.get("d_ff", RUN["f"]),
+               blocks=sh.get("n_blocks", RUN["blocks"]), vocab=sh.get("vocab", RUN["vocab"]),
+               heads=sh.get("n_heads", RUN["heads"]),
+               swiglu=bool(arch.get("swiglu")), final_norm=bool(arch.get("final_norm")))
+    if sch:
+        kind = sch.get("kind", "?")
+        text = f"warmup {sch.get('warmup_steps', 0):,}, {kind}"
+        if kind == "wsd":
+            text += f", decay {sch.get('decay_frac', 0):g} of {sch.get('token_budget', 0) / 1e9:g} G tokens"
+        RUN["schedule"] = text
+    if opt:
+        name = "Muon + Adam" if opt.get("muon") else "Adam"
+        if opt.get("bf16_master"):
+            name += ", BF16 masters"
+        RUN["optimizer"] = name
+        RUN["adam"] = f"beta2 {opt.get('beta2', 0):g}, weight decay {opt.get('weight_decay', 0):g}"
+        RUN["clip"] = f"{opt.get('grad_clip', 0):g}"
 # Rough estimates, in tokens so they follow the real speed, set from the samples
 # of this run. The last value is the expected training loss, extended from its
 # curve.
@@ -65,8 +97,10 @@ MILESTONES = [
     ["Final model", "The full result; the chat fine-tune follows on its own", None, 2.4],
 ]
 RESUME = re.compile(rb"\[([\d-]+ [\d:]+)\] resuming epoch \d+ at window (\d+)/")
-TESTS = ROOT / "logs/run555m/tests"	# samples of scripts/run555m_checks.py
-HELLASWAG = ROOT / "logs/run555m/hellaswag.jsonl"	# one bench result per line
+# Next to the followed log (main sets them): logs/RUN/tests holds the samples
+# of scripts/run555m_checks.py, logs/RUN/hellaswag.jsonl one bench result per line.
+TESTS = ROOT / "logs/run555m/tests"
+HELLASWAG = ROOT / "logs/run555m/hellaswag.jsonl"
 TRAIN_ARGS = re.compile(rb"batch=(\d+) grad_accum=(\d+) lr=(\S+) window=(\d+)")
 EVAL = re.compile(rb"\] eval at (\d+) tokens: val NLL ([\d.]+) \+- ([\d.]+) \(ppl ([\d.]+)"
                   rb"(?:, ([\d.]+) bits/byte)?, (\d+) windows\)")
@@ -83,36 +117,41 @@ def flops_per_token(window: int) -> float:
     """Train FLOPs of one token: 6 per weight of the blocks and head, plus
     causal attention. The trainer's own figure counts the FFN twice and drops
     the head, so it is not used here."""
-    weights = N_BLOCKS * (4 * D_MODEL ** 2 + 2 * D_MODEL * D_FF) + D_MODEL * VOCAB
-    return 6.0 * weights + 6.0 * N_BLOCKS * window * D_MODEL
+    d, f, nb = RUN["d"], RUN["f"], RUN["blocks"]
+    ffn = (3 if RUN["swiglu"] else 2) * d * f
+    weights = nb * (4 * d * d + ffn) + d * RUN["vocab"]
+    return 6.0 * weights + 6.0 * nb * window * d
 PROGRESS = re.compile(
     rb"ep \d+/\d+ .*?(\d+)/(\d+) NLL ([\d.]+) win ([\d.]+) ([\d.]+)ms/t "
-    rb"(\d+)t/s ~([\d.]+)TF (\d+)MB")
+    rb"(\d+)t/s ~([\d.]+)TF (?:lr \S+ )?(\d+)MB")
 
 
 def run_params(args: tuple | None, total_tokens: int) -> list:
     """Groups of (label, value) for the top of the page."""
-    d, f, v = D_MODEL, D_FF, VOCAB
-    block = 4 * d * d + 2 * d * f + f + d + 4 * d
-    total = N_BLOCKS * block + d * v + v
+    # As lm_param_count: SwiGLU's W1 is d x 2f with a 2f bias; every norm
+    # stores a gain and a bias (RMSNorm keeps its bias at zero).
+    d, f, v, nb = RUN["d"], RUN["f"], RUN["vocab"], RUN["blocks"]
+    g = 2 if RUN["swiglu"] else 1
+    block = 4 * d * d + (g + 1) * d * f + g * f + d + 4 * d
+    total = nb * block + d * v + v + (2 * d if RUN["final_norm"] else 0)
     n = lambda x: f"{x:,}"
     groups = [
         ["Model", [
             ["Parameters", n(total)],
             ["Vocabulary", n(v)],
             ["D model", n(d)],
-            ["Blocks", n(N_BLOCKS)],
-            ["Heads", f"{N_HEADS} of {d // N_HEADS}"],
+            ["Blocks", n(nb)],
+            ["Heads", f"{RUN['heads']} of {d // RUN['heads']}"],
             ["FFN width", n(f)],
-            ["Max context", n(MAX_CTX)],
+            ["Max context", n(RUN["ctx"])],
         ]],
         ["Matrices", [
             ["Shared embed and head", f"{n(d)} x {n(v)} ({n(d * v)})"],
             ["Wq, Wk, Wv, Wo", f"{n(d)} x {n(d)}, 4 per block"],
-            ["FFN W1", f"{n(d)} x {n(f)}"],
+            ["FFN W1", f"{n(d)} x {n(g * f)}" + (" (SwiGLU gate and up)" if g == 2 else "")],
             ["FFN W2", f"{n(f)} x {n(d)}"],
             ["One block", n(block)],
-            ["All blocks", n(N_BLOCKS * block)],
+            ["All blocks", n(nb * block)],
         ]],
     ]
     train = [["Tokens", f"{total_tokens / 1e9:.2f} G"] if total_tokens else ["Tokens", "-"]]
@@ -123,8 +162,9 @@ def run_params(args: tuple | None, total_tokens: int) -> list:
                   ["Tokens per step", n(step)]]
         if total_tokens:
             train.append(["Steps", n(total_tokens // step)])
-        train.append(["Learning rate", f"{lr}, warmup 1,000, cosine"])
-    train += [["Adam", "beta2 0.95, weight decay 0.1"], ["Gradient clip", "1.0"],
+        train.append(["Learning rate", f"{lr}, {RUN['schedule']}"])
+    train += [["Optimizer", RUN["optimizer"]], ["Adam", RUN["adam"]],
+              ["Gradient clip", RUN["clip"]],
               ["Precision", "BF16, flash attention"]]
     groups.append(["Training", train])
     return groups
@@ -182,6 +222,10 @@ class Log:
         t = TRAIN_ARGS.search(raw)
         if t:
             self.args = (int(t[1]), int(t[2]), t[3].decode(), int(t[4]))
+            self.window = int(t[4])	# the trainer's own window beats --window
+            o = OUT_ARG.search(raw)
+            if o:
+                load_manifest(o[1].decode())
         r = RESUME.search(raw)
         if r:
             self.resume(r[1].decode(), int(r[2]) * self.window)
@@ -791,6 +835,9 @@ def main() -> int:
     if args.print_url:
         print(f"http://{cfg['host']}:{cfg['port']}/")
         return 0
+    global TESTS, HELLASWAG
+    TESTS = Path(args.log).parent / "tests"
+    HELLASWAG = Path(args.log).parent / "hellaswag.jsonl"
     log = Log(Path(args.log), args.window, Path(args.log).parent / "curve.csv")
     if args.export:
         data = json.dumps(snapshot(log, args.session)).replace("</", "<\\/")

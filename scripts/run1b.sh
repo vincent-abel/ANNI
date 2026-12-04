@@ -74,7 +74,7 @@ train() {
 	    --lr 3e-4 --lr-schedule wsd --lr-warmup "$WARMUP" \
 	    --decay-frac 0.15 --token-budget "$BUDGET" \
 	    --adam-beta2 0.95 --grad-clip 1.0 --weight-decay 0.1 \
-	    --flash-attn --bf16 --eval-windows 1024 \
+	    --flash-attn --bf16 --cuda-graphs --eval-windows 1024 \
 	    --eval-every-tokens "$EVAL_EVERY" \
 	    --ckpt-minutes 30 --seed 1 $EXTRA -d
 }
@@ -105,8 +105,15 @@ if [ "${1:-}" != "--inside" ]; then
 	fi
 	need_free_gpu
 	[ -s "$TRAIN" ] || { log "missing $TRAIN"; exit 1; }
+	# A tmux server started earlier keeps its own environment: pass the
+	# overrides on the command line, or the session falls back to defaults.
+	pass=""
+	for v in RUN1B_VALIDATE ANNI VOCAB TRAIN VAL VAL_TRAIN VAL_TOKENS \
+	    WINDOW BATCH ACCUM BUDGET EXTRA; do
+		[ -n "${!v+x}" ] && pass+=" $v=$(printf %q "${!v}")"
+	done
 	tmux new-session -d -s "$SESSION" \
-	    "RUN1B_VALIDATE=${RUN1B_VALIDATE:-} $ROOT/scripts/run1b.sh --inside 2>&1 | tee -a $ROOT/$LOGS/driver.log"
+	    "env$pass $ROOT/scripts/run1b.sh --inside 2>&1 | tee -a $ROOT/$LOGS/driver.log"
 	log "started tmux session $SESSION (tmux attach -t $SESSION)"
 	exit 0
 fi
