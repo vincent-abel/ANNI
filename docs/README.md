@@ -188,6 +188,7 @@ Full code checklists live in the root [`../README.md`](../README.md): **Capable 
 - [Talking model chat fine-tune](talk-170m-chat.md)
 - [Weight-space edits](weight-space-edits.md)
 - [Weight tying](weight-tying.md)
+- [1B run plan](run1b-plan.md)
 - [100k BPE trainer](bpe-trainer-100k.md)
 - [Context 2048](context-2048.md)
 - [LR schedule on continue](lr-schedule-continue.md)
@@ -547,8 +548,11 @@ Edits to the FFN output weights, with no training: one direction projected out o
 ### [100k BPE trainer](bpe-trainer-100k.md)
 The trainer behind the 555M run's vocabulary: the sample is read in chunks, only distinct words are kept with their counts, and each merge comes from a heap. Runs of spaces are their own words.
 
+### [1B run plan](run1b-plan.md)
+About 1.0B parameters (30 blocks, D=1536, 12 heads of 128) with SwiGLU, RMSNorm, RoPE and QK-norm on the 555M run's 15.6B tokens. BF16 master weights and Muon bring it to about 12 GB; about 18 days per pass at the 555M run's rate.
+
 ### [Context 2048](context-2048.md)
-Windows of up to 2048 tokens instead of 256. Nothing in the weights depends on the length; talk-170m was stretched by training a little more on long windows, and the 555M run uses 2048 from the start.
+Windows of up to 2048 tokens instead of 256. Nothing in the weights depends on the length; talk-170m was stretched by training a little more on long windows, while the 555M run trained at 256 throughout.
 
 ### [LR schedule on continue](lr-schedule-continue.md)
 `--lr-sched-from STEP` makes warmup and decay count from a given Adam step, so a finished model can train some more with a fresh warmup and cosine.

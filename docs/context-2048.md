@@ -2,7 +2,7 @@
 
 ## Abstract
 
-The model trains and runs with windows of up to 2048 tokens instead of 256. Nothing in the weights depends on the length, so talk-170m was stretched from 256 to 2048 by training a little more on long windows (`scripts/ctx2048_run.sh`), and the 555M run uses 2048 from the first step.
+The model trains and runs with windows of up to 2048 tokens instead of 256. Nothing in the weights depends on the length, so talk-170m was stretched from 256 to 2048 by training a little more on long windows (`scripts/ctx2048_run.sh`), while the 555M run trained at 256 throughout (`WINDOW=256` in `scripts/run555m.sh`).
 
 ## What problem it solves (plain language)
 

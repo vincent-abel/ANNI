@@ -75,7 +75,9 @@ Trainable decoder-only LM in `lang/`: byte or BPE tokenizer, CUDA optional, BF16
 
 **How good is it?** Fluent, often wrong: 5–7 of 20 general questions, 6–7 of 20 small coding questions (17 of 20 at least run), 0 of 20 multi-file coding tasks. See [`qbench/`](qbench/README.md) and [`taskbench/`](taskbench/README.md).
 
-**Cooking (Stage 2):** **run555m**, 555M params (`D=1536`, 24 heads, `FF=6272`, 14 blocks, tied 100k BPE), one epoch over 15.6B tokens of web text, code and French. Started 2026-11-05; on 2026-11-10 it is 5.8B tokens in, train NLL 2.86, ~17k tok/s at 13 GB. HellaSwag so far: 29.7% → 31.4% → 33.9% (chance is 25%).
+**Stopped (Stage 2):** **run555m**, 555M params (`D=1536`, 24 heads, `FF=6272`, 14 blocks, tied 100k BPE, window 256), stopped for good on 2026-11-16 at 77% of its epoch over 15.6B tokens of web text, code and French. Last held-out NLL 3.18 (about 0.94 bits per byte), ~17.7k tok/s at 13 GB. HellaSwag: 29.7% → 31.4% → 33.9% (chance is 25%).
+
+**Next:** **run1b**, about 1.0B params (30 blocks, `D=1536`, 12 heads of 128, SwiGLU, RMSNorm, RoPE, window 1024 then 2048) on the same 15.6B tokens; see [docs/run1b-plan.md](docs/run1b-plan.md).
 
 **Open:** runtime model config (**C1**), the modern block (**C6–C10**: RMSNorm, RoPE, SwiGLU, GQA), then Stage 3: chat template, data shards, multi-GPU, DPO, serve. See **Toward ChatGPT-class (code)**.
 
@@ -85,7 +87,7 @@ Trainable decoder-only LM in `lang/`: byte or BPE tokenizer, CUDA optional, BF16
 | --- | --- | --- | --- |
 | **0 Teaching** | Neurons → Transformer train/generate in C | Neural Network … Performance | ✅ done |
 | **1 Target small LLM** | ~10–50M, BPE, ≥100 MB, readable generate | Fill GPU R\* · Efficiency E\* · Autotrain · From toy → small LLM | ✅ done, passed by talk-170m |
-| **2 Capable local** | ~100M–1B-class code path on 1–few GPUs | Talking model · 555M run · Capable local LLM (code) | 🚧 size is there (185M, 555M training); modern block open |
+| **2 Capable local** | ~100M–1B-class code path on 1–few GPUs | Talking model · 555M run · 1B run · Capable local LLM (code) | 🚧 size is there (185M, 555M stopped at 77%); 1B run and modern block planned |
 | **3 ChatGPT-class stack** | Modern arch + web-scale data path + distributed train + chat SFT/DPO + serve | Toward ChatGPT-class (code) | ⏳ first pieces: chat fine-tune, HellaSwag, 100k BPE |
 
 ## Roadmap
@@ -357,7 +359,7 @@ What we had at `c7a9a88` was a **byte-level** educational model (`LM_BYTE_VOCAB`
 - [ ] Eval suite: window NLL, long-context NLL, held-out PPL, and a few fixed prompts for qualitative checks (have: held-out NLL, HellaSwag, `qbench/`, `taskbench/`; long-context NLL still open)
 - [ ] Multi-run: already have `--seed`, shuffle, `lm merge`—document as the cheap ensemble recipe; repro flags: **E11**
 - [x] One-command Target path — see **Autotrain** (`./autotrain`, AT1–AT9)
-- [ ] After Target: Stage 2 (**C1–C14**) then Stage 3 (**ARCH/TOK/DAT/DIST/ALN/EV/SRV/OPS**) — Stage 2 under way, see **555M run**
+- [ ] After Target: Stage 2 (**C1–C14**) then Stage 3 (**ARCH/TOK/DAT/DIST/ALN/EV/SRV/OPS**) — Stage 2 under way, see **1B run**
 
 **Target quality run (Q\*)**
 
@@ -399,8 +401,23 @@ Same code, three times the parameters, four times the data.
 - [x] **BIG4** Live dashboard (`scripts/dashboard.py`): progress, loss curve, GPU, log tail
 - [x] **BIG5** HellaSwag during the run (`anni lm hellaswag`); see [docs/hellaswag.md](docs/hellaswag.md)
 - [x] **BIG6** Latent space viewer (`anni-probe`, `anni-latent`); see [docs/latent-space-viewer.md](docs/latent-space-viewer.md)
-- [ ] **BIG7** Finish the epoch (5.8B of 15.6B tokens on 2026-11-10)
-- [ ] **BIG8** Chat fine-tune, then `qbench/` and `taskbench/` against talk-170m
+- [x] **BIG7** ~~Finish the epoch~~ stopped for good at 77% (12.0B of 15.6B tokens) on 2026-11-16; the checkpoint and `curve.csv` stay as the baseline for **run1b**
+- [ ] **BIG8** ~~Chat fine-tune, then `qbench/` and `taskbench/` against talk-170m~~ dropped with **BIG7**
+
+### 1B run (run1b)
+
+About 1.0B parameters on one 16 GB card: the modern block, a 1024–2048 window, and the memory work that makes it fit. Plan: [docs/run1b-plan.md](docs/run1b-plan.md).
+
+- [ ] **R1B1** Runtime model shape (**C1**), so one binary loads run555m and run1b
+- [ ] **R1B2** Re-tokenize the 15.6B tokens with `EOS` between documents and deduplicate (**DAT3**, **DAT4**)
+- [ ] **R1B3** RMSNorm, RoPE, SwiGLU (**C6–C8**), plus QK-norm, z-loss and the 1/√(2L) init of the residual outputs
+- [ ] **R1B4** Flash attention for head size 128 (FA2 takes 16–64 today)
+- [ ] **R1B5** BF16 master weights with stochastic rounding in the fused optimizer step
+- [ ] **R1B6** Muon for the block matrices, AdamW for the table and norms
+- [ ] **R1B7** Token budget and warmup-stable-decay schedule (**C12**)
+- [ ] **R1B8** `lm eval` with bits per byte (**EV2**) and a run manifest (**OPS1**)
+- [ ] **R1B9** Short validation runs, then the `--check` memory probe at the full shape
+- [ ] **R1B10** The run: 30 × 1536, 12 heads, window 1024 then 2048 for the decay, about 18 days per pass
 
 ### Capable local LLM (code) — Stage 2
 
@@ -544,7 +561,7 @@ Progression toward non-toy:
 
     toy KB → 10 MB → 100 MB → 1 GB → 10 GB+   ← we are here
 
-talk-170m read 15 GB of text (3.81B tokens); run555m is reading 15.6B tokens: FineWeb-Edu, permissively licensed GitHub code, and French from FineWeb-2. The fetch scripts download it all.
+talk-170m read 15 GB of text (3.81B tokens); run555m read 12.0B of its 15.6B tokens before it was stopped: FineWeb-Edu, permissively licensed GitHub code, and French from FineWeb-2. The fetch scripts download it all.
 
 Byte LMs need **more raw text** than subword LMs for similar fluency. Prefer document-level held-out splits. Wikipedia and other freely licensed text are fine for experiments.
 
