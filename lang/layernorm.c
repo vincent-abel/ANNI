@@ -28,6 +28,7 @@ layernorm *layernorm_create(void)
 	vec_zero(ln->dgamma);
 	vec_zero(ln->dbeta);
 	ln->eps = 1e-5;
+	ln->rms = lm_arch_cur.rmsnorm ? 1 : 0;
 	return ln;
 }
 
@@ -84,10 +85,11 @@ static int ln_xhat_ensure(ln_cache *c)
 ** A backward that cannot recompute x_hat on the fly: write it from x_src
 ** on the device (same expression as the forward), then use the stored path.
 */
-static int ln_xhat_materialise(ln_cache *c)
+static int ln_xhat_materialise(const layernorm *ln, ln_cache *c)
 {
 	ann_real *xh;
 	const ann_real *xp;
+	int rc;
 
 	if (!c->x_src)
 		return c->x_hat ? 0 : -1;
@@ -95,8 +97,14 @@ static int ln_xhat_materialise(ln_cache *c)
 		return -1;
 	xh = mat_compute_ptr(c->x_hat);
 	xp = mat_compute_ptr_const(c->x_src);
-	if (!xh || !xp || gpu_layernorm_xhat(xh, xp, c->mean->data,
-	    c->inv_std->data, c->T, LM_D_MODEL) != 0)
+	if (!xh || !xp)
+		return -1;
+	if (ln->rms)
+		rc = gpu_rms_xhat(xh, xp, c->inv_std->data, c->T, LM_D_MODEL);
+	else
+		rc = gpu_layernorm_xhat(xh, xp, c->mean->data,
+		    c->inv_std->data, c->T, LM_D_MODEL);
+	if (rc != 0)
 		return -1;
 	mat_mark_written(c->x_hat, xh);
 	c->x_src = NULL;
@@ -151,6 +159,20 @@ int layernorm_forward(mat *x, const layernorm *ln)
 	return rc;
 }
 
+/*
+** Device forward of either mode: y = norm(x) (y may alias x), x_hat
+** written when non-NULL. 0 = done, -1 = take the CPU path.
+*/
+static int ln_gpu_forward(ann_real *yp, const ann_real *xp,
+	const layernorm *ln, ann_real *xh, ln_cache *c, int T, int d)
+{
+	if (ln->rms)
+		return gpu_rms_forward(yp, xp, ln->gamma->data, xh,
+		    c->inv_std->data, T, d, ln->eps);
+	return gpu_layernorm_forward_ex(yp, xp, ln->gamma->data,
+	    ln->beta->data, xh, c->mean->data, c->inv_std->data, T, d, ln->eps);
+}
+
 int layernorm_forward_into(mat *out, const mat *in, layernorm *ln, ln_cache *c)
 {
 	int T;
@@ -173,9 +195,7 @@ int layernorm_forward_into(mat *out, const mat *in, layernorm *ln, ln_cache *c)
 		/* B12: no x_hat; the backward recomputes it from in. */
 		xp = mat_compute_ptr((mat *)in);
 		yp = mat_compute_ptr(out);
-		if (xp && yp && gpu_layernorm_forward_ex(yp, xp, ln->gamma->data,
-			ln->beta->data, NULL, c->mean->data, c->inv_std->data,
-			T, d, ln->eps) == 0) {
+		if (xp && yp && ln_gpu_forward(yp, xp, ln, NULL, c, T, d) == 0) {
 			mat_mark_written(out, yp);
 			c->x_src = in;
 			return 0;
@@ -187,9 +207,7 @@ int layernorm_forward_into(mat *out, const mat *in, layernorm *ln, ln_cache *c)
 	xp = mat_compute_ptr((mat *)in);
 	yp = mat_compute_ptr(out);
 	xh = mat_compute_ptr(c->x_hat);
-	if (xp && yp && xh && gpu_layernorm_forward_ex(yp, xp, ln->gamma->data,
-		ln->beta->data, xh, c->mean->data, c->inv_std->data, T, d,
-		ln->eps) == 0) {
+	if (xp && yp && xh && ln_gpu_forward(yp, xp, ln, xh, c, T, d) == 0) {
 		mat_mark_written(out, yp);
 		mat_mark_written(c->x_hat, xh);
 		return 0;
@@ -197,6 +215,96 @@ int layernorm_forward_into(mat *out, const mat *in, layernorm *ln, ln_cache *c)
 	if (out != in && resid_copy(out, in) != 0)
 		return -1;
 	return layernorm_forward_cache(out, ln, c);
+}
+
+/* CPU RMSNorm in place: x_hat = x * inv_rms, x = gamma * x_hat. */
+static void rms_forward_host(mat *x, const layernorm *ln, ln_cache *c)
+{
+	int t;
+	int j;
+	int d = x->cols;
+	double ss;
+	double inv;
+	double v;
+
+	for (t = 0; t < x->rows; t++) {
+		ss = 0.0;
+		for (j = 0; j < d; j++) {
+			v = mat_get(x, t, j);
+			ss += v * v;
+		}
+		inv = 1.0 / sqrt(ss / (double)d + ln->eps);
+		c->mean->data[t] = 0.0;
+		c->inv_std->data[t] = inv;
+		for (j = 0; j < d; j++) {
+			v = mat_get(x, t, j) * inv;
+			mat_set(c->x_hat, t, j, v);
+			mat_set(x, t, j, v * ln->gamma->data[j]);
+		}
+	}
+}
+
+/*
+** CPU RMSNorm backward: with g = dy * gamma,
+** dx = (g - x_hat * sum(g * x_hat) / d) * inv_rms, dgamma += dy * x_hat.
+** dbeta is left alone: beta is not part of the function.
+*/
+static void rms_backward_host(mat *dx, const mat *dy, layernorm *ln,
+	const ln_cache *c)
+{
+	int t;
+	int j;
+	int d = LM_D_MODEL;
+	double inv;
+	double s;
+	double g;
+
+	for (t = 0; t < c->T; t++) {
+		inv = c->inv_std->data[t];
+		s = 0.0;
+		for (j = 0; j < d; j++) {
+			ln->dgamma->data[j] += mat_get(dy, t, j) * mat_get(c->x_hat, t, j);
+			s += mat_get(dy, t, j) * ln->gamma->data[j]
+			    * mat_get(c->x_hat, t, j);
+		}
+		s /= (double)d;
+		for (j = 0; j < d; j++) {
+			g = mat_get(dy, t, j) * ln->gamma->data[j];
+			mat_set(dx, t, j, (g - mat_get(c->x_hat, t, j) * s) * inv);
+		}
+	}
+}
+
+/* Device backward from x_src (x_hat not stored); 0 = done. */
+static int ln_gpu_backward_x(mat *dx, const mat *dy, layernorm *ln,
+	const ln_cache *c, const ann_real *xp, int accumulate)
+{
+	if (ln->rms)
+		return gpu_rms_backward_x(dx, dy, ln->gamma->data, xp,
+		    c->inv_std->data, c->T, LM_D_MODEL, ln->dgamma->data,
+		    accumulate);
+	return gpu_layernorm_backward_x(dx, dy, ln->gamma->data, xp,
+	    c->mean->data, c->inv_std->data, c->T, LM_D_MODEL,
+	    ln->dgamma->data, ln->dbeta->data, accumulate);
+}
+
+/* Device backward from the stored x_hat (accumulate: dx +=); 0 = done. */
+static int ln_gpu_backward_xhat(mat *dx, const mat *dy, layernorm *ln,
+	const ln_cache *c, const ann_real *xhp, int accumulate)
+{
+	if (ln->rms)
+		return accumulate
+		    ? gpu_rms_backward_acc(dx, dy, ln->gamma->data, xhp,
+			c->inv_std->data, c->T, LM_D_MODEL, ln->dgamma->data)
+		    : gpu_rms_backward(dx, dy, ln->gamma->data, xhp,
+			c->inv_std->data, c->T, LM_D_MODEL, ln->dgamma->data);
+	return accumulate
+	    ? gpu_layernorm_backward_acc(dx, dy, ln->gamma->data, xhp,
+		c->inv_std->data, c->T, LM_D_MODEL, ln->dgamma->data,
+		ln->dbeta->data)
+	    : gpu_layernorm_backward(dx, dy, ln->gamma->data, xhp,
+		c->inv_std->data, c->T, LM_D_MODEL, ln->dgamma->data,
+		ln->dbeta->data);
 }
 
 int layernorm_forward_cache(mat *x, layernorm *ln, ln_cache *c)
@@ -227,14 +335,16 @@ int layernorm_forward_cache(mat *x, layernorm *ln, ln_cache *c)
 	mat_try_pin(c->x_hat);
 	xp = mat_compute_ptr(x);
 	xh = mat_compute_ptr(c->x_hat);
-	if (xp && xh && gpu_layernorm_forward_ex(xp, xp, ln->gamma->data,
-		ln->beta->data, xh, c->mean->data, c->inv_std->data, T, d,
-		ln->eps) == 0) {
+	if (xp && xh && ln_gpu_forward(xp, xp, ln, xh, c, T, d) == 0) {
 		mat_mark_written(x, xp);
 		mat_mark_written(c->x_hat, xh);
 		return 0;
 	}
 	(void)mat_ensure_host(x);
+	if (ln->rms) {
+		rms_forward_host(x, ln, c);
+		return 0;
+	}
 	for (t = 0; t < T; t++) {
 		mean = 0.0;
 		for (j = 0; j < d; j++)
@@ -280,13 +390,11 @@ int layernorm_backward_add(mat *dx, const mat *dy, layernorm *ln,
 		dyp = mat_compute_ptr_const(dy);
 		xp = mat_compute_ptr_const(c->x_src);
 		if (dxp && dyp && xp
-		    && gpu_layernorm_backward_x(dx, dy, ln->gamma->data, xp,
-			c->mean->data, c->inv_std->data, c->T, LM_D_MODEL,
-			ln->dgamma->data, ln->dbeta->data, 1) == 0) {
+		    && ln_gpu_backward_x(dx, dy, ln, c, xp, 1) == 0) {
 			mat_mark_device(dx);
 			return 0;
 		}
-		if (ln_xhat_materialise((ln_cache *)c) != 0)
+		if (ln_xhat_materialise(ln, (ln_cache *)c) != 0)
 			return -1;
 	}
 	mat_try_pin(dx);
@@ -296,9 +404,7 @@ int layernorm_backward_add(mat *dx, const mat *dy, layernorm *ln,
 	dyp = mat_compute_ptr_const(dy);
 	xhp = mat_compute_ptr_const(c->x_hat);
 	if (dxp && dyp && xhp
-	    && gpu_layernorm_backward_acc(dx, dy, ln->gamma->data, xhp,
-		c->inv_std->data, c->T, LM_D_MODEL, ln->dgamma->data,
-		ln->dbeta->data) == 0) {
+	    && ln_gpu_backward_xhat(dx, dy, ln, c, xhp, 1) == 0) {
 		mat_mark_device(dx);
 		return 0;
 	}
@@ -336,13 +442,11 @@ int layernorm_backward(mat *dx, const mat *dy, layernorm *ln, const ln_cache *c)
 		dyp = mat_compute_ptr_const(dy);
 		xp = mat_compute_ptr_const(c->x_src);
 		if (dxp && dyp && xp
-		    && gpu_layernorm_backward_x(dx, dy, ln->gamma->data, xp,
-			c->mean->data, c->inv_std->data, c->T, d,
-			ln->dgamma->data, ln->dbeta->data, 0) == 0) {
+		    && ln_gpu_backward_x(dx, dy, ln, c, xp, 0) == 0) {
 			mat_mark_device(dx);
 			return 0;
 		}
-		if (ln_xhat_materialise((ln_cache *)c) != 0)
+		if (ln_xhat_materialise(ln, (ln_cache *)c) != 0)
 			return -1;
 	}
 	mat_try_pin(dx);
@@ -352,9 +456,7 @@ int layernorm_backward(mat *dx, const mat *dy, layernorm *ln, const ln_cache *c)
 	dyp = mat_compute_ptr_const(dy);
 	xhp = mat_compute_ptr_const(c->x_hat);
 	if (dxp && dyp && xhp
-	    && gpu_layernorm_backward(dx, dy, ln->gamma->data, xhp,
-		c->inv_std->data, c->T, d, ln->dgamma->data,
-		ln->dbeta->data) == 0) {
+	    && ln_gpu_backward_xhat(dx, dy, ln, c, xhp, 0) == 0) {
 		mat_mark_device(dx);
 		return 0;
 	}
@@ -362,6 +464,10 @@ int layernorm_backward(mat *dx, const mat *dy, layernorm *ln, const ln_cache *c)
 		return -1;
 	(void)mat_ensure_host(c->x_hat);
 	mat_host_dirty(dx);
+	if (ln->rms) {
+		rms_backward_host(dx, dy, ln, c);
+		return 0;
+	}
 	for (t = 0; t < c->T; t++) {
 		inv_std = c->inv_std->data[t];
 		sum_dy = 0.0;

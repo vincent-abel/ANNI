@@ -14,13 +14,20 @@ typedef struct	layernorm {
 	vec	*dgamma;
 	vec	*dbeta;
 	double	eps;
+	/*
+	** RMSNorm (lm_arch_cur.rmsnorm at create time): y = gamma * x * inv_rms,
+	** inv_rms = 1 / sqrt(mean(x^2) + eps). beta stays allocated and zero
+	** and dbeta gets no gradient, so the tensor list does not change.
+	*/
+	int	rms;
 } layernorm;
 
 /*
 ** x_hat is NULL while the GPU recomputes it in the backward from x_src (the
 ** LayerNorm input, kept alive by the block cache) and mean / inv_std
 ** (ANN_LN_RECOMPUTE=0 stores it). x_src is set by a forward that skipped
-** x_hat and NULL when x_hat holds the current values.
+** x_hat and NULL when x_hat holds the current values. In RMS mode inv_std
+** holds inv_rms and mean is not used.
 */
 typedef struct	ln_cache {
 	mat		*x_hat;
