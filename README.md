@@ -531,7 +531,7 @@ The model changes its own weights after training: per request on a throwaway ada
 - [ ] **DRM6** Gate: held-out bits per byte, HellaSwag, `qbench/`, `taskbench/` must not regress and a probe built from the episodes must improve, else roll back; every night logged
 - [ ] **DRM7** Repeated nights (the self-improvement loop): periodic merge into a new base, held-out sets the dreams never read, refreshed over time
 - [ ] **DRM8** Fast-weight memory layer (Titans / TTT-layer style) that learns the context in the forward pass
-- [ ] **DRM9** Merge into the weights: fold an accepted adapter into the base, or write the night directly into chosen matrices (FFN of a few blocks), with a per-night snapshot for rollback
+- [ ] **DRM9** Merge into the weights by weight editing, no loss gradient: keys and target values from forward passes with and without the context, a closed-form least-squares write into the FFN output matrices of a few blocks that preserves ordinary-text outputs (MEMIT / AlphaEdit style), per-night snapshot for rollback; builds on `scripts/lm_edit.c` (**TALK7**). Falls back to a gradient adapter, then a fold, for skills the gate rejects
 - [ ] **DRM10** Context consolidation (Cortex-style): imagined future questions answered with the context, distilled into a delta so the gain stays without the context; several deltas combined by weighted sum, gated together
 
 ## Target

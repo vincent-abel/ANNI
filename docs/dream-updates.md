@@ -45,10 +45,26 @@ An update is a weight delta \(\Delta\). By default it is a low-rank adapter \(\D
 |---|---|---|
 | Adapter | \(\Delta\) stays a separate file, loaded beside \(\theta_0\) | delete the file |
 | Fold | \(\theta_0' = \theta_0 + \Delta\) after an accepted night, then a fresh adapter | keep \(\theta_0\) or \(\Delta\) to subtract it |
-| Direct | the night trains chosen full matrices (for example the FFN of a few blocks), no adapter | snapshot of those matrices before the night |
+| Direct (gradient-free) | a closed-form edit of the FFN output matrix of a few blocks, computed from forward passes, no loss gradient (below) | snapshot of those matrices before the night |
 | Combine | several independent deltas (one per document, project or user) summed or weighted, \(\theta = \theta_0 + \sum_i \lambda_i \Delta_i\) | drop or rescale one \(\Delta_i\) |
 
-Every mode goes through the same gate, and every merge keeps what it needs to be undone. Direct writes are the most expressive and the hardest to undo cleanly once later nights build on them, so they keep a snapshot per night and a limit on how many nights back a rollback can go.
+Every mode goes through the same gate, and every merge keeps what it needs to be undone. Direct writes are the hardest to undo cleanly once later nights build on them, so they keep a snapshot per night and a limit on how many nights back a rollback can go.
+
+**Gradient-free write (DRM9).** The preferred direct mode writes into the weights by weight editing, with no loss and no backward pass. The FFN of block \(l\) is read as a key–value memory: its hidden activation \(h \in \mathbb{R}^{D_{FF}}\) is the key, and its output \(o = h W_2\) (\(W_2\) is \(D_{FF} \times D\)) is the value written into the residual stream.
+
+1. *Keys.* Run the model on the dream questions \(q\) without the context. At the chosen positions, stack the keys of block \(l\) into \(K \in \mathbb{R}^{n \times D_{FF}}\).
+2. *Targets.* Run it again with the context \(c\) before each \(q\). The residual stream after block \(l\) differs by \(\delta\) at the same positions. The target value is what the block writes today plus that difference, \(V^* = K W_2 + \delta\), so \(R = V^* - K W_2 = \delta\). Both are forward passes.
+3. *Preservation.* \(C = \mathbb{E}[h^\top h]\) over pretraining windows, the second moment of the keys the block normally sees, gathered once per model with forward passes (as `scripts/lm_edit.c` already gathers moments of \(o\)).
+4. *Edit.* The least-squares update that maps the new keys to their targets while moving the old outputs as little as possible:
+   \[
+   \Delta W_2 = \bigl(K^\top K + \lambda C\bigr)^{-1} K^\top R
+   \]
+   one \(D_{FF} \times D_{FF}\) solve per block (4096 × 4096 at the 1B shape). Optionally, as in AlphaEdit, project \(\Delta W_2\) onto the null space of \(C\)'s top eigenvectors so the outputs on ordinary text do not move at all.
+5. Spread \(\delta\) over a few consecutive blocks (MEMIT) instead of writing it all in one, then gate as usual.
+
+Cost: forward passes and one linear solve per block, seconds rather than a fine-tune. Where ROME and MEMIT find the target value with a small gradient search, here the target comes from the context forward pass, so the whole edit is gradient-free.
+
+Limits: a closed-form write stores associations (facts, names, a project's conventions). The weight-space edits on talk-170m showed that an edit can remove a behaviour but not add a skill, and the same is expected here. When the gate rejects the edit, or the knowledge is a skill rather than a fact, the night falls back to a gradient update into an adapter, which can then be folded.
 
 Each night writes a record: episodes used, dreams kept and rejected, scores before and after, accept or roll back.
 
@@ -75,6 +91,7 @@ Each night writes a record: episodes used, dreams kept and rejected, scores befo
 
 - [1B run plan](run1b-plan.md): the model this would first run on.
 - [HellaSwag](hellaswag.md): one of the gate's scores.
+- [Weight-space edits](weight-space-edits.md): the gradient-free edits already done on talk-170m (`scripts/lm_edit.c`).
 
 ## References
 
@@ -87,5 +104,8 @@ Each night writes a record: episodes used, dreams kept and rejected, scores befo
 - Zweiger et al., *Self-Adapting Language Models* (SEAL), 2025.
 - Zhang et al., *Cortex: Consolidating Context into Parametric Memory*, arXiv:2610.20399, 2026 (prospective queries, context distilled into LoRA or FFN updates that can be merged; on a 14B model, after 50 facts added one by one, 88.9% of the in-context gain kept and 99.8% of the other scores; technical report, not peer reviewed).
 - Ilharco et al., *Editing Models with Task Arithmetic*, 2023 (adding and subtracting weight deltas).
+- Meng et al., *Locating and Editing Factual Associations in GPT* (ROME), 2022.
+- Meng et al., *Mass-Editing Memory in a Transformer* (MEMIT), 2023.
+- Fang et al., *AlphaEdit: Null-Space Constrained Knowledge Editing for Language Models*, 2025.
 - Zheng et al., *Dream-RSI: Recursive Self-Improvement through Evolving Worlds*, arXiv:2609.14858, 2026: a "dream" loop that replays past searches to improve an agent's search policy; the weights never change, so it is the name's source more than a method used here.
 - Shumailov et al., *AI models collapse when trained on recursively generated data*, 2024.
