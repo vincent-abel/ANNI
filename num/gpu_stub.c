@@ -772,6 +772,10 @@ void gpu_graph_set_mode(int on)
 	(void)on;
 }
 
+void gpu_graph_pool_release(void)
+{
+}
+
 int gpu_graph_supported(void)
 {
 	return 0;

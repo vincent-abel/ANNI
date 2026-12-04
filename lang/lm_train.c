@@ -1779,6 +1779,12 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 	nw = text_dataset_n_windows(ds);
 	if (nw <= 0)
 		return -1.0;
+	/* Alias weights/grads into optimizer flats before measuring free VRAM. */
+	if (lm_adam_to_device(opt) != 0) {
+		mat_try_pin(model->dw_head);
+		lm_weights_to_device(model);
+		lm_adam_invalidate(opt);
+	}
 	/* batch_size <= 0: auto (see resolve_batch). */
 	batch_size = resolve_batch(batch_size, ds->window, model->vocab_size,
 	    nw, debug);
@@ -1807,9 +1813,6 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 	g_dbg_swiglu = (model->tr && model->tr->n_blocks > 0
 	    && model->tr->blocks[0].ffn->swiglu) ? 1 : 0;
 	g_dbg_window = ds->window;
-	mat_try_pin(model->dw_head);
-	lm_weights_to_device(model);	/* G1: twins in sync for the whole run */
-	lm_adam_invalidate(opt);	/* A1: re-read weights into d_param once */
 	(void)gpu_copy_stream();	/* R8: create async copy stream if CUDA */
 	total_steps = epochs * nw;
 	done_steps = 0;
@@ -1825,6 +1828,7 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 		int nh = (int)text_dataset_head(ds, head, ctx_probe_len(ds));
 
 		last = lm_nll(model, head, nh);
+		gpu_graph_pool_release();
 	}
 	win = -1.0;
 	if (eval_every > 0) {
@@ -1836,6 +1840,7 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 		}
 		win = probe_windows(model, val ? val : ds, eval_windows, &pk,
 		    NULL);
+		gpu_graph_pool_release();
 	}
 	t0 = wall_sec();
 	last_ckpt = t0;
@@ -2429,9 +2434,11 @@ double lm_train_stream(lm *model, text_stream *train, lm_adam *opt,
 	}
 	if (pack_ctx_init(&pk, &batch_size, T, debug) != 0)
 		return -1.0;
-	mat_try_pin(model->dw_head);
-	lm_weights_to_device(model);
-	lm_adam_invalidate(opt);	/* A1: re-read weights into d_param once */
+	if (lm_adam_to_device(opt) != 0) {
+		mat_try_pin(model->dw_head);
+		lm_weights_to_device(model);
+		lm_adam_invalidate(opt);
+	}
 	last = -1.0;
 	win = -1.0;
 	t0 = wall_sec();
@@ -2862,9 +2869,11 @@ int lm_train_bench_packed(lm *model, lm_adam *opt, const int *ids, int *B,
 	memcpy(pk.ids, ids, (size_t)Bv * (size_t)T * sizeof(int));
 	for (i = 0; i < Bv; i++)
 		pk.lens[i] = T;
-	mat_try_pin(model->dw_head);
-	lm_weights_to_device(model);
-	lm_adam_invalidate(opt);
+	if (lm_adam_to_device(opt) != 0) {
+		mat_try_pin(model->dw_head);
+		lm_weights_to_device(model);
+		lm_adam_invalidate(opt);
+	}
 	(void)gpu_copy_stream();
 	opt->weight_decay = g_weight_decay;
 	opt->grad_clip = g_grad_clip;

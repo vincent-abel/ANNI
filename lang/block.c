@@ -8,8 +8,8 @@
 #include "resid.h"
 
 static int g_act_checkpoint;
-/* When set, drop/recompute every stride-th block (2 = keep ~half VRAM, half recompute). */
-static int g_act_ckpt_stride = 2;
+/* When set, drop/recompute every stride-th block (1 = checkpoint every block). */
+static int g_act_ckpt_stride = 1;
 
 void block_set_act_checkpoint(int on)
 {
@@ -476,6 +476,8 @@ transformer_cache *transformer_cache_create_packed_dims(int B, int T,
 			transformer_cache_free(&c);
 			return NULL;
 		}
+		if (block_ckpt_layer(i))
+			block_cache_drop_device(bc);
 		c->bc[i] = *bc;
 		free(bc);
 	}

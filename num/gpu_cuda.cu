@@ -3236,8 +3236,12 @@ static void pool_release_all(void)
 	int i;
 
 	for (i = 0; i < g_pool_n; i++)
-		if (g_pool[i].free)
+		if (g_pool[i].free) {
+#if CUDART_VERSION >= 12000 && defined(ANN_CUBLAS)
+			fp8_act_forget(g_pool[i].p);
+#endif
 			(void)cudaFree(g_pool[i].p);
+		}
 	for (i = 0; i < g_pool_nbin; i++)
 		free(g_pool_bin[i].stk);
 	free(g_pool_bin);
@@ -3367,7 +3371,7 @@ extern "C" void *gpu_malloc(size_t nbytes)
 ** addresses, so a twin of a freed buffer must not survive the free: a new
 ** buffer at the same address (same size) would be served the old data.
 */
-static void twins_forget_dev(const void *p)
+static void twins_forget_dev(const void *p, int keep_fp8_act)
 {
 	int i;
 
@@ -3397,7 +3401,8 @@ static void twins_forget_dev(const void *p)
 	qkv_bf16_forget(p);
 #if CUDART_VERSION >= 12000 && defined(ANN_CUBLAS)
 	fp8_wt_invalidate((const ann_real *)p);
-	fp8_act_forget(p);
+	if (!keep_fp8_act)
+		fp8_act_forget(p);
 #endif
 }
 
@@ -3412,7 +3417,7 @@ extern "C" void gpu_free(void *p)
 
 	if (!p)
 		return;
-	twins_forget_dev(p);
+	twins_forget_dev(p, g_graph_mode);
 	if (g_graph_mode) {
 		pthread_mutex_lock(&g_pool_mu);
 		if ((i = pool_find(p)) >= 0 && !g_pool[i].free) {
@@ -3441,6 +3446,9 @@ extern "C" void gpu_free(void *p)
 			return;
 		}
 	}
+#if CUDART_VERSION >= 12000 && defined(ANN_CUBLAS)
+	fp8_act_forget(p);
+#endif
 	cudaFree(p);
 }
 
@@ -10812,6 +10820,16 @@ extern "C" void gpu_graph_set_mode(int on)
 		pthread_mutex_unlock(&g_pool_mu);
 	}
 	g_graph_mode = on;
+}
+
+extern "C" void gpu_graph_pool_release(void)
+{
+	if (!gpu_available())
+		return;
+	(void)cudaStreamSynchronize(g_st);
+	pthread_mutex_lock(&g_pool_mu);
+	pool_release_all();
+	pthread_mutex_unlock(&g_pool_mu);
 }
 
 /* Graphs need the capturable compute stream (FP8 delayed scales are device-only). */

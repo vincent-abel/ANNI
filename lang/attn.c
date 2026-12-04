@@ -999,39 +999,54 @@ static int pcache_ensure_seq(attn_pcache *c)
 	return 0;
 }
 
+/* One shared backward scratch set for all layers (backward is serial). */
+static mat *g_pc_dq;
+static mat *g_pc_dk;
+static mat *g_pc_dv;
+static mat *g_pc_dconcat;
+static mat *g_pc_dtmp;
+static int g_pc_n;
+
 static int pcache_ensure_scratch(attn_pcache *c)
 {
-	if (!c->dq) {
-		c->dq = mat_create_dev(c->n, LM_D_MODEL);
-		c->dk = mat_create_dev(c->n, LM_D_MODEL);
-		c->dv = mat_create_dev(c->n, LM_D_MODEL);
-		c->dconcat = mat_create_dev(c->n, LM_D_MODEL);
+	if (g_pc_n != c->n || !g_pc_dq) {
+		mat_free(&g_pc_dq);
+		mat_free(&g_pc_dk);
+		mat_free(&g_pc_dv);
+		mat_free(&g_pc_dconcat);
+		mat_free(&g_pc_dtmp);
+		g_pc_n = 0;
+		g_pc_dq = mat_create_dev(c->n, LM_D_MODEL);
+		g_pc_dk = mat_create_dev(c->n, LM_D_MODEL);
+		g_pc_dv = mat_create_dev(c->n, LM_D_MODEL);
+		g_pc_dconcat = mat_create_dev(c->n, LM_D_MODEL);
 		/* dtmp only serves mat_mul_wt_add's fallback: see pcache_wt_add. */
 		if (!attn_vram_lazy())
-			c->dtmp = mat_create_dev(c->n, LM_D_MODEL);
-		if (c->dq && c->dk && c->dv && c->dconcat) {
-			mat_try_pin(c->dq);
-			mat_try_pin(c->dk);
-			mat_try_pin(c->dv);
-			mat_try_pin(c->dconcat);
-			mat_try_pin(c->dtmp);
+			g_pc_dtmp = mat_create_dev(c->n, LM_D_MODEL);
+		if (g_pc_dq && g_pc_dk && g_pc_dv && g_pc_dconcat) {
+			mat_try_pin(g_pc_dq);
+			mat_try_pin(g_pc_dk);
+			mat_try_pin(g_pc_dv);
+			mat_try_pin(g_pc_dconcat);
+			mat_try_pin(g_pc_dtmp);
+			g_pc_n = c->n;
 		}
 	}
-	return (c->dq && c->dk && c->dv && c->dconcat) ? 0 : -1;
+	return (g_pc_dq && g_pc_dk && g_pc_dv && g_pc_dconcat) ? 0 : -1;
 }
 
 /* dx += g W^T: the cuBLAS accumulate needs no scratch; dtmp on first fallback. */
 static int pcache_wt_add(attn_pcache *c, mat *dx, const mat *g, const mat *w)
 {
-	if (!c->dtmp) {
+	if (!g_pc_dtmp) {
 		if (gpu_mat_mul_bt_acc(dx, g, w) == 0)
 			return 0;
-		c->dtmp = mat_create_dev(c->n, LM_D_MODEL);
-		if (!c->dtmp)
+		g_pc_dtmp = mat_create_dev(c->n, LM_D_MODEL);
+		if (!g_pc_dtmp)
 			return -1;
-		mat_try_pin(c->dtmp);
+		mat_try_pin(g_pc_dtmp);
 	}
-	return mat_mul_wt_add(dx, g, w, c->dtmp);
+	return mat_mul_wt_add(dx, g, w, g_pc_dtmp);
 }
 
 void attn_pcache_free(attn_pcache **c)
@@ -1299,10 +1314,10 @@ int attn_mha_backward_packed(mat *dx, const mat *dout, attn *a,
 	scale = 1.0 / sqrt((double)a->d_head);
 	if (pcache_ensure_scratch(c) != 0)
 		return -1;
-	dconcat = c->dconcat;
-	dq = c->dq;
-	dk = c->dk;
-	dv = c->dv;
+	dconcat = g_pc_dconcat;
+	dq = g_pc_dq;
+	dk = g_pc_dk;
+	dv = g_pc_dv;
 	/* Fat weight grads + dconcat over all B*T rows. */
 	if (mat_outer_add(a->dwo, c->concat, dout) != 0)
 		return -1;

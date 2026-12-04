@@ -1478,6 +1478,8 @@ int lm_nll_rows_packed(lm *model, lm_cache *c, const int *ids, int B, int T,
 {
 	mat *hc;
 	mat *lg;
+	mat lg_view;
+	int lg_owned = 0;
 	int *tgt;
 	ann_real *dp;
 	int rows;
@@ -1492,7 +1494,15 @@ int lm_nll_rows_packed(lm *model, lm_cache *c, const int *ids, int B, int T,
 	V = model->vocab_size;
 	rows = B * (T - 1);
 	hc = mat_create_dev(rows, LM_D_MODEL);
-	lg = mat_create_dev(rows, V);
+	if (g_ce_delta && g_ce_delta->d_data && g_ce_delta->rows >= rows
+	    && g_ce_delta->cols == V) {
+		lg_view = *g_ce_delta;
+		lg_view.rows = rows;
+		lg = &lg_view;
+	} else {
+		lg = mat_create_dev(rows, V);
+		lg_owned = 1;
+	}
 	tgt = malloc((size_t)rows * sizeof(int));
 	rc = -1;
 	if (!hc || !lg || !tgt)
@@ -1520,7 +1530,8 @@ int lm_nll_rows_packed(lm *model, lm_cache *c, const int *ids, int B, int T,
 	rc = 0;
 out:
 	mat_free(&hc);
-	mat_free(&lg);
+	if (lg_owned)
+		mat_free(&lg);
 	free(tgt);
 	return rc;
 }

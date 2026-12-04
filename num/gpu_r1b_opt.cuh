@@ -98,9 +98,9 @@ extern "C" size_t gpu_r1b_muon_ws_bytes(int max_rc, int max_s)
 ** Newton-Schulz matrix always has rows <= cols), and per-block sums of U^2
 ** in fixed order: the Frobenius norm is the same bits every run.
 */
-__global__ static void r1b_muon_mom_kernel(const ann_real *g, ann_real *m,
-	int rows, int cols, int tr, float mu, float gscale, float *xf,
-	double *part)
+__global__ static void r1b_muon_mom_kernel(const ann_real *g, void *m_buf,
+	int m_bf16, int rows, int cols, int tr, float mu, float gscale,
+	float *xf, double *part)
 {
 	__shared__ double s[256];
 	int n = rows * cols;
@@ -111,10 +111,16 @@ __global__ static void r1b_muon_mom_kernel(const ann_real *g, ann_real *m,
 	for (k = blockIdx.x * blockDim.x + threadIdx.x; k < n;
 	    k += gridDim.x * blockDim.x) {
 		float gg = g[k] * gscale;
-		float mm = mu * m[k] + gg;
+		float m_old = m_bf16
+		    ? __bfloat162float(((__nv_bfloat16 *)m_buf)[k])
+		    : ((ann_real *)m_buf)[k];
+		float mm = mu * m_old + gg;
 		float u = gg + mu * mm;
 
-		m[k] = mm;
+		if (m_bf16)
+			((__nv_bfloat16 *)m_buf)[k] = __float2bfloat16(mm);
+		else
+			((ann_real *)m_buf)[k] = mm;
 		xf[tr ? (k % cols) * rows + k / cols : k] = u;
 		acc += (double)u * (double)u;
 	}
@@ -258,7 +264,7 @@ static int r1b_newton_schulz(float *xf, __nv_bfloat16 *xb, float *af,
 #endif
 
 extern "C" int gpu_r1b_muon_step(ann_real *d_w, void *d_w_bf16,
-	ann_real *d_g, ann_real *d_m, int rows, int cols, double lr, double mu,
+	ann_real *d_g, void *d_m, int rows, int cols, double lr, double mu,
 	double grad_scale, int bf16_master, unsigned seed, int t, int base,
 	void *ws, int max_rc, int max_s)
 {
@@ -302,8 +308,9 @@ extern "C" int gpu_r1b_muon_step(ann_real *d_w, void *d_w_bf16,
 	nb = (n + 255) / 256;
 	if (nb > R1B_MUON_NB)
 		nb = R1B_MUON_NB;
-	r1b_muon_mom_kernel<<<nb, 256, 0, g_st>>>(d_g, d_m, rows, cols, tr,
-	    (float)mu, (float)grad_scale, xf, part);
+	r1b_muon_mom_kernel<<<nb, 256, 0, g_st>>>(d_g, d_m,
+	    bf16_master ? 1 : 0, rows, cols, tr, (float)mu, (float)grad_scale,
+	    xf, part);
 	r1b_muon_norm_kernel<<<1, 256, 0, g_st>>>(part, nb, scale);
 	r1b_muon_scale_kernel<<<(n + 255) / 256, 256, 0, g_st>>>(xf, xb, n,
 	    scale);

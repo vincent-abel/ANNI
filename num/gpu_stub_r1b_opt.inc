@@ -32,7 +32,7 @@ size_t gpu_r1b_muon_ws_bytes(int max_rc, int max_s)
 }
 
 int gpu_r1b_muon_step(ann_real *d_w, void *d_w_bf16, ann_real *d_g,
-	ann_real *d_m, int rows, int cols, double lr, double mu,
+	void *d_m, int rows, int cols, double lr, double mu,
 	double grad_scale, int bf16_master, unsigned seed, int t, int base,
 	void *ws, int max_rc, int max_s)
 {

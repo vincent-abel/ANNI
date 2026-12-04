@@ -21,9 +21,10 @@ static void r1b_opt_gpu_one(int rows, int cols, int bf16_master)
 	float *mg = malloc((size_t)n * sizeof(float));
 	float *gz = malloc((size_t)n * sizeof(float));
 	unsigned short *wb = malloc((size_t)n * sizeof(unsigned short));
+	unsigned short *mb = malloc((size_t)n * sizeof(unsigned short));
 	float *d_w;
 	float *d_g;
-	float *d_m;
+	void *d_m;
 	void *d_wb;
 	void *ws;
 	size_t wsb = gpu_r1b_muon_ws_bytes(n, s);
@@ -38,28 +39,46 @@ static void r1b_opt_gpu_one(int rows, int cols, int bf16_master)
 	double mmax = 0.0;
 	int k;
 
-	assert(w && g && m && u && o && wc && wg && mg && gz && wb && wsb > 0);
+	assert(w && g && m && u && o && wc && wg && mg && gz && wb && mb && wsb > 0);
 	srand(77 + rows);
 	for (k = 0; k < n; k++) {
 		w[k] = (float)(0.05 * ((double)rand() / RAND_MAX - 0.5));
 		g[k] = (float)((double)rand() / RAND_MAX - 0.5);
 		m[k] = (float)(0.3 * ((double)rand() / RAND_MAX - 0.5));
+		if (bf16_master) {
+			union { float f; unsigned u; } b;
+
+			b.f = r1b_bf16_rne(m[k]);
+			m[k] = b.f;
+			mb[k] = (unsigned short)(b.u >> 16);
+		}
 	}
 	d_w = (float *)gpu_malloc((size_t)n * 4);
 	d_g = (float *)gpu_malloc((size_t)n * 4);
-	d_m = (float *)gpu_malloc((size_t)n * 4);
+	d_m = gpu_malloc((size_t)n * (bf16_master ? 2u : 4u));
 	d_wb = gpu_malloc((size_t)n * 2);
 	ws = gpu_malloc(wsb);
 	assert(d_w && d_g && d_m && d_wb && ws);
 	assert(gpu_memcpy_h2d(d_w, w, (size_t)n * 4) == 0);
 	assert(gpu_memcpy_h2d(d_g, g, (size_t)n * 4) == 0);
-	assert(gpu_memcpy_h2d(d_m, m, (size_t)n * 4) == 0);
+	assert(gpu_memcpy_h2d(d_m, bf16_master ? (void *)mb : (void *)m,
+	    (size_t)n * (bf16_master ? 2u : 4u)) == 0);
 	gpu_adam_set_weight_decay(wd);
 	assert(gpu_r1b_muon_step(d_w, d_wb, d_g, d_m, rows, cols, lr, mu, gs,
 	    bf16_master, 11u, 3, 0, ws, n, s) == 0);
 	assert(gpu_stream_sync() == 0);
 	assert(gpu_memcpy_d2h(wg, d_w, (size_t)n * 4) == 0);
-	assert(gpu_memcpy_d2h(mg, d_m, (size_t)n * 4) == 0);
+	if (bf16_master) {
+		assert(gpu_memcpy_d2h(mb, d_m, (size_t)n * 2) == 0);
+		for (k = 0; k < n; k++) {
+			union { float f; unsigned u; } b;
+
+			b.u = ((unsigned)mb[k]) << 16;
+			mg[k] = b.f;
+		}
+	} else {
+		assert(gpu_memcpy_d2h(mg, d_m, (size_t)n * 4) == 0);
+	}
 	assert(gpu_memcpy_d2h(gz, d_g, (size_t)n * 4) == 0);
 	assert(gpu_memcpy_d2h(wb, d_wb, (size_t)n * 2) == 0);
 	/* CPU reference, the host step's expressions. */
@@ -67,7 +86,7 @@ static void r1b_opt_gpu_one(int rows, int cols, int bf16_master)
 		float gg = g[k] * (float)gs;
 		float mm = (float)mu * m[k] + gg;
 
-		m[k] = mm;
+		m[k] = bf16_master ? r1b_bf16_rne(mm) : mm;
 		u[k] = gg + (float)mu * mm;
 	}
 	assert(lm_muon_newton_schulz(u, o, rows, cols) == 0);
@@ -118,6 +137,7 @@ static void r1b_opt_gpu_one(int rows, int cols, int bf16_master)
 	free(mg);
 	free(gz);
 	free(wb);
+	free(mb);
 }
 
 /* Direct unit check of gpu_r1b_adam_step_sr vs CPU reference. */
@@ -463,6 +483,42 @@ static void r1b_opt_gpu_no_fp32_master(void)
 	rig_close(&r);
 }
 
+/* Pre-step lm_adam_to_device aliases weights/grads and stores Muon m in BF16. */
+static void r1b_opt_gpu_bf16_muon_budget(void)
+{
+	rig r;
+	size_t expected;
+	int i;
+
+	rig_open(&r, GPU_PREC_BF16);
+	r1b_opt_rig_flags(&r);
+	assert(lm_adam_to_device(r.opt) == 0);
+	assert(r.opt->d_param == NULL);
+	assert(r.opt->d_param_bf16 != NULL);
+	assert(r.opt->d_m_muon != NULL);
+	for (i = 0; i < r.opt->n_segs; i++) {
+		const lm_adam_seg *s = &r.opt->segs[i];
+
+		if (!s->w || !s->dw)
+			continue;
+		assert(s->w->on_device == MAT_DEV_ALIASED);
+		assert(s->dw->on_device == MAT_DEV_ALIASED);
+		assert((char *)s->w->d_data
+		    == (char *)r.opt->d_param_bf16 + (size_t)s->doff * 2u);
+		assert(s->dw->d_data == r.opt->d_grad + s->doff);
+	}
+	expected = (size_t)r.opt->n_adam * 14u
+	    + (size_t)(r.opt->n - r.opt->n_adam) * 8u
+	    + gpu_r1b_muon_ws_bytes(r.opt->muon_max_rc, r.opt->muon_max_s);
+	assert(lm_adam_device_bytes(r.opt) == expected);
+	block_set_act_checkpoint(1);
+	r1b_opt_gpu_steps(&r, 0, 3, 2e-3);
+	block_set_act_checkpoint(0);
+	printf("  r1b_opt: pre-step alias + BF16 Muon m: %zu bytes (exact 14B AdamW / 8B Muon)\n",
+	    expected);
+	rig_close(&r);
+}
+
 static void test_r1b_opt_gpu(void)
 {
 	if (!gpu_available())
@@ -474,6 +530,7 @@ static void test_r1b_opt_gpu(void)
 	r1b_opt_gpu_one(256, 64, 1);
 	r1b_opt_gpu_legacy();
 	r1b_opt_gpu_no_fp32_master();
+	r1b_opt_gpu_bf16_muon_budget();
 	r1b_opt_gpu_trains();
 	g_r1b_opt_on = 0;
 	r1b_opt_gpu_resume();

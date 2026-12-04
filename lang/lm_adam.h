@@ -54,6 +54,7 @@ typedef struct	lm_adam {
 	void		*d_param_bf16;	/* Adam-fused BF16 twins (GEMM path) */
 	ann_real	*d_grad;
 	ann_real	*d_m;	/* device m/v stay resident across steps */
+	void		*d_m_muon;	/* BF16 Muon momentum under --bf16-master */
 	ann_real	*d_v;
 	int	dev_mv;	/* 1: d_m/d_v newer than slots[].m/v */
 	int	params_valid;	/* 1: d_param already mirrors the weights */

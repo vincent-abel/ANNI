@@ -122,7 +122,7 @@ lm_adam *lm_adam_create(lm *model)
 	opt->t = 0;
 	opt->h_m = opt->h_v = NULL;
 	opt->d_param = opt->d_grad = opt->d_m = opt->d_v = NULL;
-	opt->d_param_bf16 = NULL;
+	opt->d_param_bf16 = opt->d_m_muon = NULL;
 	opt->dev_mv = 0;
 	opt->params_valid = 0;
 	opt->offload_mv = 0;
@@ -279,12 +279,13 @@ static void release_gpu(lm_adam *opt)
 	gpu_free(opt->d_param_bf16);
 	gpu_free(opt->d_grad);
 	gpu_free(opt->d_m);
+	gpu_free(opt->d_m_muon);
 	gpu_free(opt->d_v);
 	gpu_free(opt->d_muon_ws);
 	free(opt->h_m);
 	free(opt->h_v);
 	opt->d_param = opt->d_grad = opt->d_m = opt->d_v = NULL;
-	opt->d_param_bf16 = NULL;
+	opt->d_param_bf16 = opt->d_m_muon = NULL;
 	opt->d_muon_ws = NULL;
 	opt->dev_bytes = 0;
 	opt->h_m = opt->h_v = NULL;
@@ -347,13 +348,59 @@ static int upload_host_bf16(void *dst_dev, const ann_real *src_host, int n)
 	return rc;
 }
 
+/* Download a device BF16 slice into host FP32 floats. */
+static int download_bf16_host(ann_real *dst_host, const void *src_dev, int n)
+{
+	unsigned short *tmp;
+	int k;
+	int rc;
+
+	if (!dst_host || !src_dev || n <= 0)
+		return -1;
+	tmp = malloc((size_t)n * sizeof(unsigned short));
+	if (!tmp)
+		return -1;
+	rc = gpu_memcpy_d2h(tmp, src_dev, (size_t)n * sizeof(unsigned short));
+	if (rc == 0) {
+		for (k = 0; k < n; k++) {
+			union { float f; unsigned u; } b;
+
+			b.u = ((unsigned)tmp[k]) << 16;
+			dst_host[k] = b.f;
+		}
+	}
+	free(tmp);
+	return rc;
+}
+
 /* Allocate persistent device flats once; m/v are uploaded on first use. */
-static int gpu_buffers_init(lm_adam *opt)
+static int gpu_buffers_init(lm_adam *opt, int need_mv)
 {
 	size_t nbytes;
 	int i;
 
 	if (!opt->d_param_bf16) {
+		/*
+		** Drop any pre-pinned per-matrix device twins BEFORE allocating
+		** the flats so both never coexist in VRAM (7.65 GiB at 1B).
+		*/
+		for (i = 0; i < opt->n_segs; i++) {
+			lm_adam_seg *s = &opt->segs[i];
+
+			if (s->w && s->w->d_data
+			    && s->w->on_device != MAT_DEV_ALIASED) {
+				if (s->w->on_device == MAT_DEV_DEVICE)
+					(void)mat_pull_host(s->w);
+				mat_device_free(s->w);
+			}
+			if (s->dw && s->dw->d_data
+			    && s->dw->on_device != MAT_DEV_ALIASED) {
+				if (s->dw->on_device == MAT_DEV_DEVICE)
+					(void)mat_ensure_host(s->dw);
+				mat_device_free(s->dw);
+			}
+		}
+		gpu_graph_pool_release();
 		nbytes = (size_t)opt->n * sizeof(ann_real);
 		opt->h_m = malloc(nbytes);
 		opt->h_v = malloc(nbytes);
@@ -449,26 +496,41 @@ static int gpu_buffers_init(lm_adam *opt)
 	}
 	nbytes = (size_t)opt->n * sizeof(ann_real);
 	/* S13: re-alloc m/v each step when offloaded between steps. */
-	if (!opt->d_m) {
+	if (need_mv && !opt->d_m) {
 		/* v only for the AdamW runs: all of them without Muon. */
 		size_t vbytes = (size_t)opt->n_adam * sizeof(ann_real);
+		int muon_bf16 = opt->muon && opt->bf16_master
+		    && opt->n > opt->n_adam;
+		size_t mbytes = muon_bf16 ? vbytes : nbytes;
 
-		opt->d_m = gpu_malloc(nbytes);
+		opt->d_m = gpu_malloc(mbytes);
 		opt->d_v = gpu_malloc(vbytes);
-		if (!opt->d_m || !opt->d_v) {
+		if (muon_bf16)
+			opt->d_m_muon = gpu_malloc(
+			    (size_t)(opt->n - opt->n_adam) * 2u);
+		if (!opt->d_m || !opt->d_v || (muon_bf16 && !opt->d_m_muon)) {
 			release_gpu(opt);
 			return -1;
 		}
-		if (gpu_memcpy_h2d(opt->d_m, opt->h_m, nbytes) != 0
+		if (gpu_memcpy_h2d(opt->d_m, opt->h_m, mbytes) != 0
+		    || (muon_bf16 && upload_host_bf16(opt->d_m_muon,
+		    opt->h_m + opt->n_adam, opt->n - opt->n_adam) != 0)
 		    || gpu_memcpy_h2d(opt->d_v, opt->h_v, vbytes) != 0) {
 			release_gpu(opt);
 			return -1;
 		}
 	}
-	/* param (when FP32) + BF16 twin + grad + m, v of the AdamW runs, NS workspace. */
-	opt->dev_bytes = (size_t)opt->n * ((opt->d_param ? 4u : 0u) + 2u + 4u + 4u)
-	    + (size_t)opt->n_adam * 4u + (opt->d_muon_ws
-	    ? gpu_r1b_muon_ws_bytes(opt->muon_max_rc, opt->muon_max_s) : 0);
+	/* param (when FP32) + BF16 twin + grad + m (BF16 for Muon under bf16_master), v, NS ws. */
+	{
+		size_t mb = opt->d_m ? (opt->d_m_muon
+		    ? (size_t)opt->n_adam * 4u + (size_t)(opt->n - opt->n_adam) * 2u
+		    : (size_t)opt->n * 4u) : 0;
+		size_t vb = opt->d_v ? (size_t)opt->n_adam * 4u : 0;
+
+		opt->dev_bytes = (size_t)opt->n * ((opt->d_param ? 4u : 0u) + 2u + 4u)
+		    + mb + vb + (opt->d_muon_ws
+		    ? gpu_r1b_muon_ws_bytes(opt->muon_max_rc, opt->muon_max_s) : 0);
+	}
 	if (opt->offload_mv || g_adam_offload)
 		opt->offload_mv = 1;
 	return 0;
@@ -478,7 +540,7 @@ int lm_adam_to_device(lm_adam *opt)
 {
 	if (!opt || !gpu_available())
 		return 0;
-	return gpu_buffers_init(opt);
+	return gpu_buffers_init(opt, !(opt->offload_mv || g_adam_offload));
 }
 
 /* After step: D2H m/v and free device twins to reclaim VRAM. */
@@ -489,15 +551,20 @@ static void adam_offload_mv(lm_adam *opt)
 	if (!opt || !opt->offload_mv || !opt->d_m || !opt->d_v || !opt->h_m
 	    || !opt->h_v)
 		return;
-	nbytes = (size_t)opt->n * sizeof(ann_real);
+	nbytes = (size_t)(opt->d_m_muon ? opt->n_adam : opt->n)
+	    * sizeof(ann_real);
 	if (gpu_memcpy_d2h(opt->h_m, opt->d_m, nbytes) != 0
+	    || (opt->d_m_muon && download_bf16_host(opt->h_m + opt->n_adam,
+	    opt->d_m_muon, opt->n - opt->n_adam) != 0)
 	    || gpu_memcpy_d2h(opt->h_v, opt->d_v, (size_t)opt->n_adam
 	    * sizeof(ann_real)) != 0)
 		return;
 	flat_to_slots(opt);
 	gpu_free(opt->d_m);
+	gpu_free(opt->d_m_muon);
 	gpu_free(opt->d_v);
 	opt->d_m = opt->d_v = NULL;
+	opt->d_m_muon = NULL;
 	opt->dev_mv = 0;
 }
 
@@ -514,8 +581,11 @@ void lm_adam_sync_host(lm_adam *opt)
 			(void)mat_pull_host(opt->segs[i].w);
 	if (!opt->dev_mv || !opt->d_m || !opt->d_v)
 		return;
-	nbytes = (size_t)opt->n * sizeof(ann_real);
+	nbytes = (size_t)(opt->d_m_muon ? opt->n_adam : opt->n)
+	    * sizeof(ann_real);
 	if (gpu_memcpy_d2h(opt->h_m, opt->d_m, nbytes) != 0
+	    || (opt->d_m_muon && download_bf16_host(opt->h_m + opt->n_adam,
+	    opt->d_m_muon, opt->n - opt->n_adam) != 0)
 	    || gpu_memcpy_d2h(opt->h_v, opt->d_v, (size_t)opt->n_adam
 	    * sizeof(ann_real)) != 0)
 		return;
@@ -646,7 +716,7 @@ static int adam_step_gpu(lm_adam *opt, double lr, double grad_scale)
 {
 	int i;
 
-	if (gpu_buffers_init(opt) != 0)
+	if (gpu_buffers_init(opt, 1) != 0)
 		return -1;
 	/*
 	** Same-stream gather → Adam → scatter (async D2D). One sync after
@@ -700,7 +770,10 @@ static int adam_step_gpu(lm_adam *opt, double lr, double grad_scale)
 		if (s->muon && gpu_r1b_muon_step(
 		    opt->d_param ? opt->d_param + s->doff : NULL,
 		    (char *)opt->d_param_bf16 + (size_t)s->doff * 2u,
-		    opt->d_grad + s->doff, opt->d_m + s->doff, s->rows,
+		    opt->d_grad + s->doff,
+		    opt->d_m_muon ? (void *)((char *)opt->d_m_muon
+		    + (size_t)(s->doff - opt->n_adam) * 2u)
+		    : (void *)(opt->d_m + s->doff), s->rows,
 		    s->cols, lr, opt->muon_mu, grad_scale, opt->bf16_master,
 		    opt->sr_seed, opt->t, s->doff, opt->d_muon_ws,
 		    opt->muon_max_rc, opt->muon_max_s) != 0)
@@ -842,9 +915,10 @@ static void muon_seg_host(lm_adam *opt, const lm_adam_seg *s, double lr,
 	for (k = 0; u && o && k < s->n; k++) {
 		lm_adam_slot *sl = &opt->slots[s->off + k];
 		float gg = *sl->grad * gs;
-		float mm = mu * sl->m + gg;
+		float m_old = opt->bf16_master ? r1b_bf16_rne(sl->m) : sl->m;
+		float mm = mu * m_old + gg;
 
-		sl->m = mm;
+		sl->m = opt->bf16_master ? r1b_bf16_rne(mm) : mm;
 		u[k] = gg + mu * mm;
 	}
 	if (!u || !o || lm_muon_newton_schulz(u, o, s->rows, s->cols) != 0) {
