@@ -43,6 +43,7 @@ LOGS = ROOT / "logs/run1b"
 ANNI = ROOT / "anni"	# the run uses ./anni as built from HEAD, with the bench
 BENCH = ANNI
 MODEL = ROOT / "models/run1b.bin"
+RUN_MODEL = MODEL	# --model may point MODEL at a kept copy of a save
 WINDOW = 1024
 CHAT_STEP = "First chat try"
 SEPARATOR = "\n\n---\n\n"
@@ -76,7 +77,7 @@ dashboard.load_manifest(str(MODEL.relative_to(ROOT)))
 PARAMS = dashboard.param_count()
 ADAM_HEADER = 20	# has_adam, epoch, step, t, n as int32
 STARTED = re.compile(rb"\[([\d-]+ [\d:]+)\] epoch \d+/\d+ starting")
-SAVED = re.compile(rb"\[([\d-]+ [\d:]+)\] saved checkpoint \S+ \(epoch \d+, window (\d+)/")
+SAVED = re.compile(rb"\[([\d-]+ [\d:]+)\] (?:stopped on request; )?saved checkpoint \S+ \(epoch \d+, window (\d+)/")
 WORD_PROMPTS = [
     "The history of the Roman Empire",
     "The main reason why the sky is blue is",
@@ -143,7 +144,7 @@ def trainer() -> int | None:
     out = subprocess.run(["pgrep", "-x", "anni"], capture_output=True, text=True).stdout
     for pid in out.split():
         args = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
-        if b"lm train" in args and str(MODEL.relative_to(ROOT)).encode() in args:
+        if b"lm train" in args and str(RUN_MODEL.relative_to(ROOT)).encode() in args:
             return int(pid)
     return None
 
@@ -273,6 +274,17 @@ def summary(data: bytes) -> str:
     return ", ".join(parts)
 
 
+def until_save(data: bytes, model: Path) -> bytes:
+    """The log up to the save that wrote `model`: the last one for the run's
+    own file, else the save closest in time to the file (a kept copy)."""
+    found = list(SAVED.finditer(data))
+    if model == RUN_MODEL or not found:
+        return data
+    when = model.stat().st_mtime
+    best = min(found, key=lambda m: abs(stamp(m[1]) - when))
+    return data[:best.end()]
+
+
 def hellaswag(step: str, model: Path, title: str) -> None:
     """Add a row for `step`, an error row if it fails: the training must go on."""
     say(f"hellaswag on {model.name}, as {step}")
@@ -311,7 +323,7 @@ def run_level(level: str) -> None:
             finetune(level)
         except (OSError, subprocess.SubprocessError) as e:
             failed = e
-    title = summary((LOGS / "pretrain.log").read_bytes())
+    title = summary(until_save((LOGS / "pretrain.log").read_bytes(), MODEL))
     part = TESTS / f".part-{step_slug(level)}"
     shutil.rmtree(part, ignore_errors=True)
     part.mkdir(parents=True)
@@ -384,9 +396,16 @@ stopped_at = 0.0
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--now", metavar="STEP", help="test the last save as this step")
+    ap.add_argument("--model", type=Path,
+                    help="with --now: test this copy of a save instead of the run's file")
     args = ap.parse_args()
+    if args.model:
+        global MODEL
+        if not args.now:
+            sys.exit("--model goes with --now")
+        MODEL = args.model.resolve()
     if args.now:
-        if trainer():
+        if trainer() or alive("run1b"):
             sys.exit("the run is training: stop it first")
         if args.now not in [m[0] for m in MILESTONES]:
             sys.exit(f"steps: {', '.join(m[0] for m in MILESTONES)}")

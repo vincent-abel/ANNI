@@ -38,7 +38,10 @@ WINDOW=${WINDOW:-1024}
 BATCH=${BATCH:-2}
 ACCUM=${ACCUM:-64}
 BUDGET=${BUDGET:-15600000000}
-CKPT_BLOCKS=${CKPT_BLOCKS:-22}
+# Blocks whose activations are recomputed in the backward (30 = all). Keeping
+# some (22 keeps 8, +1.6 GB) leaves too little VRAM to instantiate the CUDA
+# graph on a 16 GB card, and the graph is worth far more.
+CKPT_BLOCKS=${CKPT_BLOCKS:-30}
 EXTRA=${EXTRA:-}
 CHECK_SECONDS=${CHECK_SECONDS:-600}
 # Greedy samples of the live model, on the dashboard (OUT.samples.jsonl).
