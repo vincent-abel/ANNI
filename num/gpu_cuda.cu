@@ -1613,6 +1613,23 @@ static void fp8_wt_invalidate(const ann_real *fp32)
 	}
 }
 
+/*
+** fp32 was freed: its FP8 copies are free slots now, buffers kept for the
+** next weight of the same size. Keeping the dead key filled the cache (the
+** FP32 weights of the start probe, before the Adam flat aliases them), and
+** a full cache then freed and allocated inside the graph capture.
+*/
+static void fp8_wt_forget(const ann_real *fp32)
+{
+	int i;
+
+	for (i = 0; i < FP8_WT_SLOTS; i++)
+		if (g_fp8_wt[i].fp32 == fp32) {
+			g_fp8_wt[i].fp32 = NULL;
+			g_fp8_wt[i].valid = 0;
+		}
+}
+
 static int fp8_wt_get_ex(const ann_real *fp32, int rows, int cols,
 	int transposed, int e5m2, void **out_fp8, float **out_scale)
 {
@@ -1632,12 +1649,37 @@ static int fp8_wt_get_ex(const ann_real *fp32, int rows, int cols,
 			e = &g_fp8_wt[i];
 			break;
 		}
-		if (free_slot < 0 && !g_fp8_wt[i].fp32)
+		/* A free slot, preferring one whose buffers already fit. */
+		if (!g_fp8_wt[i].fp32 && (free_slot < 0
+		    || (g_fp8_wt[i].fp8 && g_fp8_wt[i].scale
+		    && g_fp8_wt[i].n == n && g_fp8_wt[free_slot].n != n)))
 			free_slot = i;
 	}
+	if (!e && free_slot >= 0 && g_fp8_wt[free_slot].fp8
+	    && g_fp8_wt[free_slot].scale && g_fp8_wt[free_slot].n == n) {
+		/* Same size: reuse the buffers, no free or allocation. */
+		e = &g_fp8_wt[free_slot];
+		e->fp32 = fp32;
+		e->rows = rows;
+		e->cols = cols;
+		e->transposed = transposed;
+		e->e5m2 = e5m2;
+		e->valid = 0;
+	}
 	if (!e) {
-		if (free_slot < 0)
-			free_slot = 0;
+		if (capturing_now()) {
+			capture_refuse("FP8 weight copy allocated inside a capture", __LINE__);
+			return -1;
+		}
+		if (free_slot < 0) {
+			static int rr;
+			static int warned;
+
+			free_slot = rr++ % FP8_WT_SLOTS;
+			if (!warned++)
+				fprintf(stderr, "[fp8] weight cache full (%d slots): evicting round robin\n",
+				    FP8_WT_SLOTS);
+		}
 		e = &g_fp8_wt[free_slot];
 		if (e->fp8)
 			cudaFree(e->fp8);
@@ -1668,6 +1710,10 @@ static int fp8_wt_get_ex(const ann_real *fp32, int rows, int cols,
 	}
 	if (!e->valid || e->n != n || e->rows != rows || e->cols != cols) {
 		if (e->n != n) {
+			if (capturing_now()) {
+				capture_refuse("FP8 weight copy resized inside a capture", __LINE__);
+				return -1;
+			}
 			cudaFree(e->fp8);
 			e->fp8 = NULL;
 			if (cudaMalloc(&e->fp8, n) != cudaSuccess) {
@@ -3596,7 +3642,7 @@ static void twins_forget_dev(const void *p, int keep_fp8_act)
 	}
 	qkv_bf16_forget(p);
 #if CUDART_VERSION >= 12000 && defined(ANN_CUBLAS)
-	fp8_wt_invalidate((const ann_real *)p);
+	fp8_wt_forget((const ann_real *)p);
 	if (!keep_fp8_act)
 		fp8_act_forget(p);
 #endif
