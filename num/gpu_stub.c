@@ -327,6 +327,11 @@ int gpu_fp8_pause(int pause)
 	return 0;
 }
 
+void gpu_fp8_set_recompute(int on)
+{
+	(void)on;
+}
+
 int gpu_fp8(void)
 {
 	return 0;
@@ -785,6 +790,11 @@ void gpu_graph_pool_release(void)
 int gpu_graph_supported(void)
 {
 	return 0;
+}
+
+const char *gpu_graph_last_error(void)
+{
+	return "";
 }
 
 unsigned gpu_param_epoch(void)

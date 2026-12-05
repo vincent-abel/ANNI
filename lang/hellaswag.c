@@ -10,7 +10,7 @@
 #define MAX_TOKENS	256	/* the context of the pretraining */
 #define BATCH		32
 #define BATCH_TOKENS	4096	/* the batch of the training: the cache fits */
-#define T_STEP		32	/* window lengths: few, each one needs a cache */
+#define T_STEP		64	/* multiple of 64 so FA2 runs (no T x T scores) */
 
 typedef struct	sequence {
 	int	*ids;
@@ -153,7 +153,19 @@ static int score_batches(lm *model, question *qs, sequence *seqs, int total)
 	float *rows = NULL;
 	int cache_T = 0;
 	int done = 0;
+	int prev_ckpt = block_act_checkpoint_enabled();
+	int prev_flash = attn_flash_enabled();
+	int prev_prec = gpu_compute_prec();
+	int prev_sync = gpu_sync_mode();
 	int rc = -1;
+
+	/* Eval only: drop unused dW twins, upload weights once, match lm eval. */
+	lm_wgrads_free_device(model);
+	lm_weights_to_device(model);
+	block_set_act_checkpoint(1);
+	attn_set_flash(1);
+	gpu_set_compute_prec(GPU_PREC_BF16);
+	gpu_set_sync_mode(GPU_SYNC_BATCH);
 
 	while (done < total) {
 		int T = seqs[done + (total - done < BATCH ? total - done : BATCH) - 1].n;
@@ -192,6 +204,10 @@ static int score_batches(lm *model, question *qs, sequence *seqs, int total)
 	fprintf(stderr, "\n");
 	rc = 0;
 out:
+	block_set_act_checkpoint(prev_ckpt);
+	attn_set_flash(prev_flash);
+	gpu_set_compute_prec(prev_prec);
+	gpu_set_sync_mode(prev_sync);
 	lm_cache_free(&c);
 	free(ids);
 	free(rows);

@@ -68,7 +68,7 @@ void mat_release_host(mat *m)
 		return;
 	free(m->data);
 	m->data = NULL;
-	if (m->d_data)
+	if (m->d_data && m->on_device != MAT_DEV_ALIASED)
 		m->on_device = MAT_DEV_DEVICE;
 }
 
@@ -133,10 +133,12 @@ int mat_to_host(mat *m)
 {
 	size_t n;
 	int aliased;
+	int fresh;
 
 	if (!m || !m->d_data)
 		return -1;
 	aliased = (m->on_device == MAT_DEV_ALIASED);
+	fresh = (m->data == NULL);
 	if (mat_alloc_host(m) != 0)
 		return -1;
 	{
@@ -144,11 +146,21 @@ int mat_to_host(mat *m)
 		int rc = aliased ? gpu_adam_pull_bf16_wt(m->data, m->d_data, ne)
 		    : 1;
 
-		if (rc < 0)
+		if (rc < 0) {
+			if (fresh) {
+				free(m->data);
+				m->data = NULL;
+			}
 			return -1;
+		}
 		n = ne * sizeof(ann_real);
-		if (rc > 0 && gpu_memcpy_d2h(m->data, m->d_data, n) != 0)
+		if (rc > 0 && gpu_memcpy_d2h(m->data, m->d_data, n) != 0) {
+			if (fresh) {
+				free(m->data);
+				m->data = NULL;
+			}
 			return -1;
+		}
 	}
 	/* Preserve Adam flat-buffer alias; otherwise host is authoritative. */
 	m->on_device = aliased ? MAT_DEV_ALIASED : MAT_DEV_HOST;
@@ -172,13 +184,15 @@ int mat_pull_host(mat *m)
 {
 	size_t n;
 	int aliased;
+	int fresh;
 
 	if (!m)
 		return -1;
 	if ((m->on_device != MAT_DEV_DEVICE && m->on_device != MAT_DEV_ALIASED)
 	    || !m->d_data)
-		return 0;
+		return m->data ? 0 : -1;
 	aliased = (m->on_device == MAT_DEV_ALIASED);
+	fresh = (m->data == NULL);
 	if (mat_alloc_host(m) != 0)
 		return -1;
 	{
@@ -186,11 +200,21 @@ int mat_pull_host(mat *m)
 		int rc = aliased ? gpu_adam_pull_bf16_wt(m->data, m->d_data, ne)
 		    : 1;
 
-		if (rc < 0)
+		if (rc < 0) {
+			if (fresh) {
+				free(m->data);
+				m->data = NULL;
+			}
 			return -1;
+		}
 		n = ne * sizeof(ann_real);
-		if (rc > 0 && gpu_memcpy_d2h(m->data, m->d_data, n) != 0)
+		if (rc > 0 && gpu_memcpy_d2h(m->data, m->d_data, n) != 0) {
+			if (fresh) {
+				free(m->data);
+				m->data = NULL;
+			}
 			return -1;
+		}
 	}
 	m->on_device = aliased ? MAT_DEV_ALIASED : MAT_DEV_SYNCED;
 	return 0;

@@ -230,12 +230,16 @@ static void test_r1b_opt_muon_trains(void)
 	fflush(stdout);
 	assert(last < first - 0.5);
 	/* Every weight holds a BF16 value; Muon slots keep v at 0. */
-	for (i = 0; i < opt->n; i++)
-		assert(r1b_bf16_rne(*opt->slots[i].param)
-		    == *opt->slots[i].param);
-	for (i = 0; i < opt->n_segs; i++)
+	for (i = 0; i < opt->n_segs; i++) {
+		const lm_adam_seg *s = &opt->segs[i];
+		const ann_real *pw = s->w ? s->w->data : s->wv->data;
+		int k;
+
+		for (k = 0; k < s->n; k++)
+			assert(r1b_bf16_rne(pw[k]) == pw[k]);
 		if (opt->segs[i].muon)
-			assert(opt->slots[opt->segs[i].off].v == 0.0f);
+			assert(opt->v[opt->segs[i].off] == 0.0f);
+	}
 	lm_cache_free(&c);
 	mat_free(&dh);
 	lm_adam_free(&opt);
@@ -285,10 +289,19 @@ static void test_r1b_opt_resume(void)
 		r1b_opt_step(b, ob, c, dh, s, 2e-3);
 	}
 	assert(oa->n == ob->n);
+	for (i = 0; i < oa->n_segs; i++) {
+		const lm_adam_seg *sa = &oa->segs[i];
+		const lm_adam_seg *sb = &ob->segs[i];
+		const ann_real *pa = sa->w ? sa->w->data : sa->wv->data;
+		const ann_real *pb = sb->w ? sb->w->data : sb->wv->data;
+		int k;
+
+		for (k = 0; k < sa->n; k++)
+			assert(pa[k] == pb[k]);
+	}
 	for (i = 0; i < oa->n; i++) {
-		assert(*oa->slots[i].param == *ob->slots[i].param);
-		assert(oa->slots[i].m == ob->slots[i].m);
-		assert(oa->slots[i].v == ob->slots[i].v);
+		assert(oa->m[i] == ob->m[i]);
+		assert(oa->v[i] == ob->v[i]);
 	}
 	printf("  r1b_opt: Muon checkpoint resume (2 + 2 steps == 4) bit-identical\n");
 	lm_cache_free(&c);
@@ -334,24 +347,38 @@ static void test_r1b_opt_legacy(void)
 	assert(lm_forward_cache(m, ids, R1B_OPT_N, c) == 0);
 	assert(lm_loss_backward(m, c, ids, R1B_OPT_N, dh, NULL) == 0);
 	assert(lm_backward(m, dh, c) == 0);
-	for (i = 0; i < opt->n; i++) {
-		w0[i] = *opt->slots[i].param;
-		gsave[i] = *opt->slots[i].grad;
+	for (i = 0; i < opt->n_segs; i++) {
+		const lm_adam_seg *s = &opt->segs[i];
+		const ann_real *pw = s->w ? s->w->data : s->wv->data;
+		const ann_real *pg = s->dw ? s->dw->data : s->dwv->data;
+		int k;
+
+		for (k = 0; k < s->n; k++) {
+			w0[s->off + k] = pw[k];
+			gsave[s->off + k] = pg[k];
+		}
 	}
 	lm_adam_step_scaled(opt, 1e-3, 0.5);
 	/* The host loop's own expressions and float stores, step t = 1. */
-	for (i = 0; i < opt->n; i++) {
-		double g = gsave[i] * 0.5;
-		double bc1 = 1.0 - pow(0.9, 1.0);
-		double bc2 = 1.0 - pow(0.999, 1.0);
-		ann_real mm = (ann_real)(0.9 * 0.0 + (1.0 - 0.9) * g);
-		ann_real vv = (ann_real)(0.999 * 0.0 + (1.0 - 0.999) * g * g);
-		ann_real p = w0[i];
+	for (i = 0; i < opt->n_segs; i++) {
+		const lm_adam_seg *s = &opt->segs[i];
+		const ann_real *pw = s->w ? s->w->data : s->wv->data;
+		int k;
 
-		p -= 1e-3 * (mm / bc1) / (sqrt(vv / bc2) + 1e-8);
-		p -= 1e-3 * 0.05 * p;
-		assert(p == *opt->slots[i].param);
-		assert(mm == opt->slots[i].m && vv == opt->slots[i].v);
+		for (k = 0; k < s->n; k++) {
+			int idx = s->off + k;
+			double g = gsave[idx] * 0.5;
+			double bc1 = 1.0 - pow(0.9, 1.0);
+			double bc2 = 1.0 - pow(0.999, 1.0);
+			ann_real mm = (ann_real)(0.9 * 0.0 + (1.0 - 0.9) * g);
+			ann_real vv = (ann_real)(0.999 * 0.0 + (1.0 - 0.999) * g * g);
+			ann_real p = w0[idx];
+
+			p -= 1e-3 * (mm / bc1) / (sqrt(vv / bc2) + 1e-8);
+			p -= 1e-3 * 0.05 * p;
+			assert(p == pw[k]);
+			assert(mm == opt->m[idx] && vv == opt->v[idx]);
+		}
 	}
 	free(w0);
 	free(gsave);

@@ -250,8 +250,12 @@ static float *r1b_opt_snapshot(rig *r)
 	assert(p);
 	lm_weights_ensure_host(r->m);
 	lm_adam_sync_host(r->opt);
-	for (i = 0; i < r->opt->n; i++)
-		p[i] = *r->opt->slots[i].param;
+	for (i = 0; i < r->opt->n_segs; i++) {
+		const lm_adam_seg *s = &r->opt->segs[i];
+		const ann_real *pw = s->w ? s->w->data : s->wv->data;
+
+		memcpy(p + s->off, pw, (size_t)s->n * sizeof(float));
+	}
 	return p;
 }
 
@@ -469,13 +473,19 @@ static void r1b_opt_gpu_no_fp32_master(void)
 	bf16_bytes = lm_adam_device_bytes(r.opt);
 	assert(fp32_bytes - bf16_bytes == (size_t)r.opt->n * 4u);
 	lm_weights_ensure_host(r.m);
-	for (i = 0; i < r.opt->n; i++) {
-		float w = *r.opt->slots[i].param;
+	for (i = 0; i < r.opt->n_segs; i++) {
+		const lm_adam_seg *s = &r.opt->segs[i];
+		const ann_real *pw = s->w ? s->w->data : s->wv->data;
+		int k;
 
-		assert(isfinite(w));
-		assert(r1b_bf16_rne(w) == w);
-		if (w != 0.0f)
-			nonzero++;
+		for (k = 0; k < s->n; k++) {
+			float w = pw[k];
+
+			assert(isfinite(w));
+			assert(r1b_bf16_rne(w) == w);
+			if (w != 0.0f)
+				nonzero++;
+		}
 	}
 	assert(nonzero > 0);
 	printf("  r1b_opt: BF16-only master: d_param NULL, saved %zu bytes (4 B x %d params)\n",
@@ -496,6 +506,8 @@ static void r1b_opt_gpu_bf16_muon_budget(void)
 	assert(r.opt->d_param == NULL);
 	assert(r.opt->d_param_bf16 != NULL);
 	assert(r.opt->d_m_muon != NULL);
+	/* Resident on GPU: host m/v and mat weight/grad mirrors are freed. */
+	assert(r.opt->m == NULL && r.opt->v == NULL);
 	for (i = 0; i < r.opt->n_segs; i++) {
 		const lm_adam_seg *s = &r.opt->segs[i];
 
@@ -503,6 +515,7 @@ static void r1b_opt_gpu_bf16_muon_budget(void)
 			continue;
 		assert(s->w->on_device == MAT_DEV_ALIASED);
 		assert(s->dw->on_device == MAT_DEV_ALIASED);
+		assert(s->w->data == NULL && s->dw->data == NULL);
 		assert((char *)s->w->d_data
 		    == (char *)r.opt->d_param_bf16 + (size_t)s->doff * 2u);
 		assert(s->dw->d_data == r.opt->d_grad + s->doff);
@@ -514,6 +527,17 @@ static void r1b_opt_gpu_bf16_muon_budget(void)
 	block_set_act_checkpoint(1);
 	r1b_opt_gpu_steps(&r, 0, 3, 2e-3);
 	block_set_act_checkpoint(0);
+	/* Streaming checkpoint save leaves host mirrors released. */
+	{
+		char path[64];
+
+		snprintf(path, sizeof(path), "/tmp/test_r1b_hostram_%ld.bin",
+		    (long)time(NULL) ^ (long)clock());
+		assert(lm_save_checkpoint(r.m, r.opt, 0, 3, path) == 0);
+		remove(path);
+		assert(r.opt->m == NULL && r.opt->v == NULL);
+		assert(r.m->w_head->data == NULL && r.m->dw_head->data == NULL);
+	}
 	printf("  r1b_opt: pre-step alias + BF16 Muon m: %zu bytes (exact 14B AdamW / 8B Muon)\n",
 	    expected);
 	rig_close(&r);

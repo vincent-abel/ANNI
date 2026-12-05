@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "gpu.h"
 #include "gradutil.h"
 #include "lm_adam.h"
@@ -31,39 +32,24 @@ static lm_adam_seg *add_seg(lm_adam *opt, mat *w, mat *dw, vec *wv,
 static void add_mat(lm_adam *opt, int *i, mat *w, mat *dw, int block_mat)
 {
 	lm_adam_seg *s;
-	int k;
 	int n;
 
-	if (!w || !dw || !w->data || !dw->data)
+	if (!w || !dw)
 		return;
 	n = w->rows * w->cols;
 	s = add_seg(opt, w, dw, NULL, NULL, *i, n);
 	s->rows = w->rows;
 	s->cols = w->cols;
 	s->block_mat = block_mat;
-	for (k = 0; k < n; k++) {
-		opt->slots[*i].param = &w->data[k];
-		opt->slots[*i].grad = &dw->data[k];
-		opt->slots[*i].m = 0.0f;
-		opt->slots[*i].v = 0.0f;
-		(*i)++;
-	}
+	*i += n;
 }
 
 static void add_vec(lm_adam *opt, int *i, vec *w, vec *dw)
 {
-	int k;
-
 	if (!w || !dw || !w->data || !dw->data)
 		return;
 	add_seg(opt, NULL, NULL, w, dw, *i, w->n);
-	for (k = 0; k < w->n; k++) {
-		opt->slots[*i].param = &w->data[k];
-		opt->slots[*i].grad = &dw->data[k];
-		opt->slots[*i].m = 0.0f;
-		opt->slots[*i].v = 0.0f;
-		(*i)++;
-	}
+	*i += w->n;
 }
 
 int lm_param_count(const lm *model)
@@ -108,19 +94,17 @@ lm_adam *lm_adam_create(lm *model)
 	opt = malloc(sizeof(lm_adam));
 	if (!opt)
 		return NULL;
-	opt->slots = calloc((size_t)n, sizeof(lm_adam_slot));
 	opt->segs = calloc((size_t)(6 + 12 * model->tr->n_blocks),
 	    sizeof(lm_adam_seg));
-	if (!opt->slots || !opt->segs) {
-		free(opt->slots);
+	if (!opt->segs) {
 		free(opt->segs);
 		free(opt);
 		return NULL;
 	}
+	opt->m = opt->v = NULL;
 	opt->n = n;
 	opt->n_segs = 0;
 	opt->t = 0;
-	opt->h_m = opt->h_v = NULL;
 	opt->d_param = opt->d_grad = opt->d_m = opt->d_v = NULL;
 	opt->d_param_bf16 = opt->d_m_muon = NULL;
 	opt->dev_mv = 0;
@@ -208,38 +192,22 @@ static void layout_segs(lm_adam *opt)
 	}
 }
 
-/* Slot m/v (checkpoint order) into the host staging (device order). */
-static void slots_to_flat(lm_adam *opt)
+/* Lazily allocate host m / v arrays (checkpoint order) when needed on CPU. */
+static int adam_host_mv_ensure(lm_adam *opt)
 {
-	int i;
-	int k;
-
-	for (i = 0; i < opt->n_segs; i++) {
-		const lm_adam_seg *s = &opt->segs[i];
-
-		for (k = 0; k < s->n; k++) {
-			opt->h_m[s->doff + k] = opt->slots[s->off + k].m;
-			if (s->doff + k < opt->n_adam)
-				opt->h_v[s->doff + k] = opt->slots[s->off + k].v;
-		}
+	if (!opt)
+		return -1;
+	if (!opt->m)
+		opt->m = calloc((size_t)opt->n, sizeof(ann_real));
+	if (!opt->v)
+		opt->v = calloc((size_t)opt->n, sizeof(ann_real));
+	if (!opt->m || !opt->v) {
+		free(opt->m);
+		free(opt->v);
+		opt->m = opt->v = NULL;
+		return -1;
 	}
-}
-
-/* Host staging (device order) back into the slots; Muon runs keep v = 0. */
-static void flat_to_slots(lm_adam *opt)
-{
-	int i;
-	int k;
-
-	for (i = 0; i < opt->n_segs; i++) {
-		const lm_adam_seg *s = &opt->segs[i];
-
-		for (k = 0; k < s->n; k++) {
-			opt->slots[s->off + k].m = opt->h_m[s->doff + k];
-			opt->slots[s->off + k].v = s->muon ? 0.0f
-			    : opt->h_v[s->doff + k];
-		}
-	}
+	return 0;
 }
 
 /*
@@ -282,13 +250,10 @@ static void release_gpu(lm_adam *opt)
 	gpu_free(opt->d_m_muon);
 	gpu_free(opt->d_v);
 	gpu_free(opt->d_muon_ws);
-	free(opt->h_m);
-	free(opt->h_v);
 	opt->d_param = opt->d_grad = opt->d_m = opt->d_v = NULL;
 	opt->d_param_bf16 = opt->d_m_muon = NULL;
 	opt->d_muon_ws = NULL;
 	opt->dev_bytes = 0;
-	opt->h_m = opt->h_v = NULL;
 	opt->dev_mv = 0;
 	opt->params_valid = 0;
 }
@@ -298,7 +263,8 @@ void lm_adam_free(lm_adam **opt)
 	if (!opt || !*opt)
 		return;
 	release_gpu(*opt);
-	free((*opt)->slots);
+	free((*opt)->m);
+	free((*opt)->v);
 	free((*opt)->segs);
 	free(*opt);
 	*opt = NULL;
@@ -324,26 +290,36 @@ void lm_adam_set_offload(int on)
 	g_adam_offload = on ? 1 : 0;
 }
 
+#define MV_CHUNK	(1 << 20)	/* 1M scalars (~2-8 MB staging) */
+
 /* Convert host FP32 floats to BF16 and upload to a device BF16 slice. */
 static int upload_host_bf16(void *dst_dev, const ann_real *src_host, int n)
 {
 	unsigned short *tmp;
+	int off;
+	int chunk;
 	int k;
-	int rc;
+	int rc = 0;
 
 	if (!dst_dev || !src_host || n <= 0)
 		return -1;
-	tmp = malloc((size_t)n * sizeof(unsigned short));
+	chunk = n < MV_CHUNK ? n : MV_CHUNK;
+	tmp = malloc((size_t)chunk * sizeof(unsigned short));
 	if (!tmp)
 		return -1;
-	for (k = 0; k < n; k++) {
-		union { float f; unsigned u; } b;
+	for (off = 0; off < n && rc == 0; off += chunk) {
+		int cur = n - off < chunk ? n - off : chunk;
 
-		b.f = r1b_bf16_rne(src_host[k]);
-		tmp[k] = isnan(b.f) ? (unsigned short)0x7FC0
-		    : (unsigned short)(b.u >> 16);
+		for (k = 0; k < cur; k++) {
+			union { float f; unsigned u; } b;
+
+			b.f = r1b_bf16_rne(src_host[off + k]);
+			tmp[k] = isnan(b.f) ? (unsigned short)0x7FC0
+			    : (unsigned short)(b.u >> 16);
+		}
+		rc = gpu_memcpy_h2d((char *)dst_dev + (size_t)off * 2u, tmp,
+		    (size_t)cur * sizeof(unsigned short));
 	}
-	rc = gpu_memcpy_h2d(dst_dev, tmp, (size_t)n * sizeof(unsigned short));
 	free(tmp);
 	return rc;
 }
@@ -352,25 +328,96 @@ static int upload_host_bf16(void *dst_dev, const ann_real *src_host, int n)
 static int download_bf16_host(ann_real *dst_host, const void *src_dev, int n)
 {
 	unsigned short *tmp;
+	int off;
+	int chunk;
 	int k;
-	int rc;
+	int rc = 0;
 
 	if (!dst_host || !src_dev || n <= 0)
 		return -1;
-	tmp = malloc((size_t)n * sizeof(unsigned short));
+	chunk = n < MV_CHUNK ? n : MV_CHUNK;
+	tmp = malloc((size_t)chunk * sizeof(unsigned short));
 	if (!tmp)
 		return -1;
-	rc = gpu_memcpy_d2h(tmp, src_dev, (size_t)n * sizeof(unsigned short));
-	if (rc == 0) {
-		for (k = 0; k < n; k++) {
+	for (off = 0; off < n && rc == 0; off += chunk) {
+		int cur = n - off < chunk ? n - off : chunk;
+
+		rc = gpu_memcpy_d2h(tmp,
+		    (const char *)src_dev + (size_t)off * 2u,
+		    (size_t)cur * sizeof(unsigned short));
+		for (k = 0; rc == 0 && k < cur; k++) {
 			union { float f; unsigned u; } b;
 
 			b.u = ((unsigned)tmp[k]) << 16;
-			dst_host[k] = b.f;
+			dst_host[off + k] = b.f;
 		}
 	}
 	free(tmp);
 	return rc;
+}
+
+/* Upload host m/v (checkpoint order) straight into device flats (device order). */
+static int upload_mv_segs(lm_adam *opt)
+{
+	int i;
+
+	if (!opt->m || !opt->v) {
+		size_t mb = (size_t)(opt->d_m_muon ? opt->n_adam : opt->n)
+		    * sizeof(ann_real);
+		size_t vb = (size_t)opt->n_adam * sizeof(ann_real);
+
+		if (gpu_memset(opt->d_m, 0, mb) != 0
+		    || gpu_memset(opt->d_v, 0, vb) != 0
+		    || (opt->d_m_muon && gpu_memset(opt->d_m_muon, 0,
+		    (size_t)(opt->n - opt->n_adam) * 2u) != 0))
+			return -1;
+		return 0;
+	}
+	for (i = 0; i < opt->n_segs; i++) {
+		const lm_adam_seg *s = &opt->segs[i];
+		size_t nb = (size_t)s->n * sizeof(ann_real);
+
+		if (s->muon && opt->d_m_muon) {
+			if (upload_host_bf16((char *)opt->d_m_muon
+			    + (size_t)(s->doff - opt->n_adam) * 2u,
+			    opt->m + s->off, s->n) != 0)
+				return -1;
+		} else if (gpu_memcpy_h2d(opt->d_m + s->doff,
+		    opt->m + s->off, nb) != 0)
+			return -1;
+		if (!s->muon && gpu_memcpy_h2d(opt->d_v + s->doff,
+		    opt->v + s->off, nb) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* Download device flats (device order) straight into host m/v (checkpoint order). */
+static int download_mv_segs(lm_adam *opt)
+{
+	int i;
+
+	if (adam_host_mv_ensure(opt) != 0)
+		return -1;
+	for (i = 0; i < opt->n_segs; i++) {
+		const lm_adam_seg *s = &opt->segs[i];
+		size_t nb = (size_t)s->n * sizeof(ann_real);
+
+		if (s->muon && opt->d_m_muon) {
+			if (download_bf16_host(opt->m + s->off,
+			    (const char *)opt->d_m_muon
+			    + (size_t)(s->doff - opt->n_adam) * 2u, s->n) != 0)
+				return -1;
+		} else if (gpu_memcpy_d2h(opt->m + s->off,
+		    opt->d_m + s->doff, nb) != 0)
+			return -1;
+		if (s->muon)
+			memset(opt->v + s->off, 0, nb);
+		else if (gpu_memcpy_d2h(opt->v + s->off,
+		    opt->d_v + s->doff, nb) != 0)
+			return -1;
+	}
+	return 0;
 }
 
 /* Allocate persistent device flats once; m/v are uploaded on first use. */
@@ -389,27 +436,27 @@ static int gpu_buffers_init(lm_adam *opt, int need_mv)
 
 			if (s->w && s->w->d_data
 			    && s->w->on_device != MAT_DEV_ALIASED) {
-				if (s->w->on_device == MAT_DEV_DEVICE)
-					(void)mat_pull_host(s->w);
+				if (s->w->on_device == MAT_DEV_DEVICE
+				    && mat_pull_host(s->w) != 0)
+					return -1;
 				mat_device_free(s->w);
 			}
 			if (s->dw && s->dw->d_data
 			    && s->dw->on_device != MAT_DEV_ALIASED) {
-				if (s->dw->on_device == MAT_DEV_DEVICE)
-					(void)mat_ensure_host(s->dw);
+				if (s->dw->on_device == MAT_DEV_DEVICE
+				    && mat_ensure_host(s->dw) != 0)
+					return -1;
 				mat_device_free(s->dw);
 			}
 		}
 		gpu_graph_pool_release();
 		nbytes = (size_t)opt->n * sizeof(ann_real);
-		opt->h_m = malloc(nbytes);
-		opt->h_v = malloc(nbytes);
 		if (!opt->bf16_master)
 			opt->d_param = gpu_malloc(nbytes);
 		opt->d_grad = gpu_malloc(nbytes);
 		/* BF16 twin of the flat masters (sole master under --bf16-master). */
 		opt->d_param_bf16 = gpu_malloc((size_t)opt->n * 2u);
-		if (!opt->h_m || !opt->h_v || (!opt->bf16_master && !opt->d_param)
+		if ((!opt->bf16_master && !opt->d_param)
 		    || !opt->d_grad
 		    || !opt->d_param_bf16) {
 			release_gpu(opt);
@@ -424,7 +471,6 @@ static int gpu_buffers_init(lm_adam *opt, int need_mv)
 				return -1;
 			}
 		}
-		slots_to_flat(opt);
 		gpu_adam_set_bf16_flat(opt->d_param_bf16, opt->d_param, opt->n);
 		/*
 		** Alias mat weight/grad twins into the flat buffers so gather /
@@ -464,6 +510,7 @@ static int gpu_buffers_init(lm_adam *opt, int need_mv)
 				continue;
 			s->w->d_data = dp;
 			s->w->on_device = MAT_DEV_ALIASED;
+			mat_release_host(s->w);
 			/*
 			** The first step's gradient already sits in the dW twin
 			** (or host): carry it into the flat. Zeroing here made
@@ -479,11 +526,14 @@ static int gpu_buffers_init(lm_adam *opt, int need_mv)
 					release_gpu(opt);
 					return -1;
 				}
-			} else
-				(void)gpu_memset(dg, 0, nb);
+			} else if (gpu_memset(dg, 0, nb) != 0) {
+				release_gpu(opt);
+				return -1;
+			}
 			mat_device_free(s->dw);
 			s->dw->d_data = dg;
 			s->dw->on_device = MAT_DEV_ALIASED;
+			mat_release_host(s->dw);
 		}
 		opt->params_valid = 1;
 		gpu_half_wt_invalidate(NULL);	/* old twin addrs are gone */
@@ -512,12 +562,16 @@ static int gpu_buffers_init(lm_adam *opt, int need_mv)
 			release_gpu(opt);
 			return -1;
 		}
-		if (gpu_memcpy_h2d(opt->d_m, opt->h_m, mbytes) != 0
-		    || (muon_bf16 && upload_host_bf16(opt->d_m_muon,
-		    opt->h_m + opt->n_adam, opt->n - opt->n_adam) != 0)
-		    || gpu_memcpy_h2d(opt->d_v, opt->h_v, vbytes) != 0) {
+		if (upload_mv_segs(opt) != 0) {
 			release_gpu(opt);
 			return -1;
+		}
+		if (!opt->offload_mv && !g_adam_offload) {
+			/* Moments now live on the device: drop host copies. */
+			free(opt->m);
+			free(opt->v);
+			opt->m = opt->v = NULL;
+			opt->dev_mv = 1;
 		}
 	}
 	/* param (when FP32) + BF16 twin + grad + m (BF16 for Muon under bf16_master), v, NS ws. */
@@ -546,20 +600,10 @@ int lm_adam_to_device(lm_adam *opt)
 /* After step: D2H m/v and free device twins to reclaim VRAM. */
 static void adam_offload_mv(lm_adam *opt)
 {
-	size_t nbytes;
-
-	if (!opt || !opt->offload_mv || !opt->d_m || !opt->d_v || !opt->h_m
-	    || !opt->h_v)
+	if (!opt || !opt->offload_mv || !opt->d_m || !opt->d_v)
 		return;
-	nbytes = (size_t)(opt->d_m_muon ? opt->n_adam : opt->n)
-	    * sizeof(ann_real);
-	if (gpu_memcpy_d2h(opt->h_m, opt->d_m, nbytes) != 0
-	    || (opt->d_m_muon && download_bf16_host(opt->h_m + opt->n_adam,
-	    opt->d_m_muon, opt->n - opt->n_adam) != 0)
-	    || gpu_memcpy_d2h(opt->h_v, opt->d_v, (size_t)opt->n_adam
-	    * sizeof(ann_real)) != 0)
+	if (download_mv_segs(opt) != 0)
 		return;
-	flat_to_slots(opt);
 	gpu_free(opt->d_m);
 	gpu_free(opt->d_m_muon);
 	gpu_free(opt->d_v);
@@ -568,29 +612,140 @@ static void adam_offload_mv(lm_adam *opt)
 	opt->dev_mv = 0;
 }
 
-void lm_adam_sync_host(lm_adam *opt)
+int lm_adam_sync_host(lm_adam *opt)
 {
-	size_t nbytes;
 	int i;
 
 	if (!opt)
-		return;
+		return -1;
 	/* Weights: device-authoritative mats -> host (state becomes synced). */
 	for (i = 0; i < opt->n_segs; i++)
-		if (opt->segs[i].w)
-			(void)mat_pull_host(opt->segs[i].w);
-	if (!opt->dev_mv || !opt->d_m || !opt->d_v)
-		return;
-	nbytes = (size_t)(opt->d_m_muon ? opt->n_adam : opt->n)
-	    * sizeof(ann_real);
-	if (gpu_memcpy_d2h(opt->h_m, opt->d_m, nbytes) != 0
-	    || (opt->d_m_muon && download_bf16_host(opt->h_m + opt->n_adam,
-	    opt->d_m_muon, opt->n - opt->n_adam) != 0)
-	    || gpu_memcpy_d2h(opt->h_v, opt->d_v, (size_t)opt->n_adam
-	    * sizeof(ann_real)) != 0)
-		return;
-	flat_to_slots(opt);
+		if (opt->segs[i].w && mat_pull_host(opt->segs[i].w) != 0)
+			return -1;
+	if (!opt->dev_mv)
+		return 0;
+	if (!opt->d_m || !opt->d_v)
+		return -1;
+	if (download_mv_segs(opt) != 0)
+		return -1;
 	opt->dev_mv = 0;
+	return 0;
+}
+
+/*
+** Stream interleaved (m, v) pairs in checkpoint order directly from the device
+** (or host m/v) in bounded chunks so checkpoint saves never allocate 8 GB.
+*/
+int lm_adam_write_mv(const lm_adam *opt, FILE *fp)
+{
+	const char *e = getenv("ANN_CKPT_CHUNKED");
+	int unchunked = (e && e[0] == '0');
+	ann_real *mbuf = NULL;
+	ann_real *vbuf = NULL;
+	ann_real *out = NULL;
+	int on_dev;
+	int i;
+	int rc = -1;
+
+	if (!opt || !fp)
+		return -1;
+	if (opt->dev_mv && (!opt->d_m || !opt->d_v))
+		return -1;
+	if (opt->dev_mv && opt->muon && opt->bf16_master
+	    && opt->n > opt->n_adam && !opt->d_m_muon)
+		return -1;
+	on_dev = (opt->dev_mv && opt->d_m && opt->d_v);
+	if (!on_dev && opt->t > 0 && (!opt->m || !opt->v))
+		return -1;
+	mbuf = malloc((size_t)MV_CHUNK * sizeof(ann_real));
+	vbuf = malloc((size_t)MV_CHUNK * sizeof(ann_real));
+	out = malloc((size_t)MV_CHUNK * 2u * sizeof(ann_real));
+	if (!mbuf || !vbuf || !out)
+		goto done;
+	for (i = 0; i < opt->n_segs; i++) {
+		const lm_adam_seg *s = &opt->segs[i];
+		int off;
+
+		for (off = 0; off < s->n; off += MV_CHUNK) {
+			int cur = s->n - off < MV_CHUNK ? s->n - off : MV_CHUNK;
+			const ann_real *mp = mbuf;
+			const ann_real *vp = vbuf;
+			int k;
+
+			if (on_dev) {
+				size_t nb = (size_t)cur * sizeof(ann_real);
+
+				if (s->muon && opt->d_m_muon) {
+					if (download_bf16_host(mbuf,
+					    (const char *)opt->d_m_muon
+					    + (size_t)(s->doff - opt->n_adam + off) * 2u,
+					    cur) != 0)
+						goto done;
+				} else if (gpu_memcpy_d2h(mbuf,
+				    opt->d_m + s->doff + off, nb) != 0)
+					goto done;
+				if (s->muon)
+					memset(vbuf, 0, nb);
+				else if (gpu_memcpy_d2h(vbuf,
+				    opt->d_v + s->doff + off, nb) != 0)
+					goto done;
+			} else if (opt->m && opt->v) {
+				mp = opt->m + s->off + off;
+				vp = opt->v + s->off + off;
+			} else {
+				memset(mbuf, 0, (size_t)cur * sizeof(ann_real));
+				memset(vbuf, 0, (size_t)cur * sizeof(ann_real));
+			}
+			if (unchunked) {
+				for (k = 0; k < cur; k++)
+					if (fwrite(&mp[k], sizeof(ann_real), 1, fp) != 1
+					    || fwrite(&vp[k], sizeof(ann_real), 1, fp) != 1)
+						goto done;
+				continue;
+			}
+			for (k = 0; k < cur; k++) {
+				out[2 * k] = mp[k];
+				out[2 * k + 1] = vp[k];
+			}
+			if (fwrite(out, sizeof(ann_real), (size_t)cur * 2u, fp)
+			    != (size_t)cur * 2u)
+				goto done;
+		}
+	}
+	rc = 0;
+done:
+	free(mbuf);
+	free(vbuf);
+	free(out);
+	return rc;
+}
+
+int lm_adam_read_mv(lm_adam *opt, FILE *fp)
+{
+	ann_real *buf;
+	int off;
+	int k;
+
+	if (!opt || !fp || adam_host_mv_ensure(opt) != 0)
+		return -1;
+	buf = malloc((size_t)MV_CHUNK * 2u * sizeof(ann_real));
+	if (!buf)
+		return -1;
+	for (off = 0; off < opt->n; off += MV_CHUNK) {
+		int cur = opt->n - off < MV_CHUNK ? opt->n - off : MV_CHUNK;
+
+		if (fread(buf, sizeof(ann_real), (size_t)cur * 2u, fp)
+		    != (size_t)cur * 2u) {
+			free(buf);
+			return -1;
+		}
+		for (k = 0; k < cur; k++) {
+			opt->m[off + k] = buf[2 * k];
+			opt->v[off + k] = buf[2 * k + 1];
+		}
+	}
+	free(buf);
+	return 0;
 }
 
 /* Bring this segment's param + grad into the flat device buffers. */
@@ -909,16 +1064,18 @@ static void muon_seg_host(lm_adam *opt, const lm_adam_seg *s, double lr,
 	float lrs;
 	float lrwd;
 	int k;
+	ann_real *pw = s->w ? s->w->data : s->wv->data;
+	ann_real *pg = s->dw ? s->dw->data : s->dwv->data;
 
 	u = malloc((size_t)s->n * sizeof(float));
 	o = malloc((size_t)s->n * sizeof(float));
 	for (k = 0; u && o && k < s->n; k++) {
-		lm_adam_slot *sl = &opt->slots[s->off + k];
-		float gg = *sl->grad * gs;
-		float m_old = opt->bf16_master ? r1b_bf16_rne(sl->m) : sl->m;
+		int idx = s->off + k;
+		float gg = pg[k] * gs;
+		float m_old = opt->bf16_master ? r1b_bf16_rne(opt->m[idx]) : opt->m[idx];
 		float mm = mu * m_old + gg;
 
-		sl->m = opt->bf16_master ? r1b_bf16_rne(mm) : mm;
+		opt->m[idx] = opt->bf16_master ? r1b_bf16_rne(mm) : mm;
 		u[k] = gg + mu * mm;
 	}
 	if (!u || !o || lm_muon_newton_schulz(u, o, s->rows, s->cols) != 0) {
@@ -933,16 +1090,16 @@ static void muon_seg_host(lm_adam *opt, const lm_adam_seg *s, double lr,
 	lrwd = (float)lr * (opt->weight_decay > 0.0
 	    ? (float)opt->weight_decay : 0.0f);
 	for (k = 0; k < s->n; k++) {
-		lm_adam_slot *sl = &opt->slots[s->off + k];
-		float p = *sl->param;
+		int idx = s->off + k;
+		float p = pw[k];
 
 		p = p - lrs * o[k] - lrwd * p;
 		if (opt->bf16_master)
 			p = r1b_bf16_sr(p, r1b_sr_hash(opt->sr_seed,
 			    (unsigned)opt->t, (unsigned)(s->doff + k)));
-		*sl->param = p;
-		*sl->grad = 0.0f;
-		sl->v = 0.0f;
+		pw[k] = p;
+		pg[k] = 0.0f;
+		opt->v[idx] = 0.0f;
 	}
 	free(u);
 	free(o);
@@ -1032,26 +1189,43 @@ void lm_adam_step_scaled(lm_adam *opt, double lr, double grad_scale)
 			    opt->t);
 	}
 	/* Host fallback: bring resident m/v, weights and grads back first. */
-	lm_adam_sync_host(opt);
+	if (lm_adam_sync_host(opt) != 0) {
+		fprintf(stderr, "[adam] step %d: host sync failed, skipping "
+		    "step\n", opt->t);
+		return;
+	}
 	for (i = 0; i < opt->n_segs; i++) {
-		if (opt->segs[i].w)
-			(void)mat_ensure_host(opt->segs[i].w);
-		if (opt->segs[i].dw)
-			(void)mat_ensure_host(opt->segs[i].dw);
+		if (opt->segs[i].w && mat_ensure_host(opt->segs[i].w) != 0) {
+			fprintf(stderr, "[adam] step %d: weight host pull "
+			    "failed, skipping step\n", opt->t);
+			return;
+		}
+		if (opt->segs[i].dw && mat_ensure_host(opt->segs[i].dw) != 0) {
+			fprintf(stderr, "[adam] step %d: grad host pull "
+			    "failed, skipping step\n", opt->t);
+			return;
+		}
 	}
 	if (opt->d_m) {
 		/* Moments now live in slots; re-upload next GPU step. */
 		release_gpu(opt);
 	}
+	if (adam_host_mv_ensure(opt) != 0)
+		return;
 	bc1 = 1.0 - pow(opt->beta1, (double)opt->t);
 	bc2 = 1.0 - pow(opt->beta2, (double)opt->t);
 	if (opt->grad_clip > 0.0) {
 		double norm = 0.0;
 		double s;
 
-		for (i = 0; i < opt->n; i++) {
-			g = *opt->slots[i].grad * grad_scale;
-			norm += g * g;
+		for (k = 0; k < opt->n_segs; k++) {
+			const lm_adam_seg *sg = &opt->segs[k];
+			const ann_real *pg = sg->dw ? sg->dw->data : sg->dwv->data;
+
+			for (i = 0; i < sg->n; i++) {
+				g = pg[i] * grad_scale;
+				norm += g * g;
+			}
 		}
 		norm = sqrt(norm);
 		if (norm > opt->grad_clip) {
@@ -1062,27 +1236,29 @@ void lm_adam_step_scaled(lm_adam *opt, double lr, double grad_scale)
 	/* Segment by segment: the segments cover the slots in order. */
 	for (k = 0; k < opt->n_segs; k++) {
 		const lm_adam_seg *s = &opt->segs[k];
+		ann_real *pw = s->w ? s->w->data : s->wv->data;
+		ann_real *pg = s->dw ? s->dw->data : s->dwv->data;
 
 		if (s->muon) {
 			muon_seg_host(opt, s, lr, grad_scale);
 			continue;
 		}
-		for (i = s->off; i < s->off + s->n; i++) {
-			g = *opt->slots[i].grad * grad_scale;
-			opt->slots[i].m = opt->beta1 * opt->slots[i].m + (1.0 - opt->beta1) * g;
-			opt->slots[i].v = opt->beta2 * opt->slots[i].v + (1.0 - opt->beta2) * g * g;
-			mhat = opt->slots[i].m / bc1;
-			vhat = opt->slots[i].v / bc2;
-			*opt->slots[i].param -= lr * mhat / (sqrt(vhat) + opt->eps);
+		for (i = 0; i < s->n; i++) {
+			int idx = s->off + i;
+
+			g = pg[i] * grad_scale;
+			opt->m[idx] = opt->beta1 * opt->m[idx] + (1.0 - opt->beta1) * g;
+			opt->v[idx] = opt->beta2 * opt->v[idx] + (1.0 - opt->beta2) * g * g;
+			mhat = opt->m[idx] / bc1;
+			vhat = opt->v[idx] / bc2;
+			pw[i] -= lr * mhat / (sqrt(vhat) + opt->eps);
 			if (opt->weight_decay > 0.0)
-				*opt->slots[i].param -= lr * opt->weight_decay
-				    * *opt->slots[i].param;
+				pw[i] -= lr * opt->weight_decay * pw[i];
 			if (opt->bf16_master)
-				*opt->slots[i].param = r1b_bf16_sr(
-				    *opt->slots[i].param, r1b_sr_hash(
+				pw[i] = r1b_bf16_sr(pw[i], r1b_sr_hash(
 				    opt->sr_seed, (unsigned)opt->t,
-				    (unsigned)(s->doff + i - s->off)));
-			*opt->slots[i].grad = 0.0f;
+				    (unsigned)(s->doff + i)));
+			pg[i] = 0.0f;
 		}
 	}
 	/* Host wrote weights and zeroed grads: device twins are stale. */

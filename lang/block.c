@@ -4,16 +4,34 @@
 #include <stdlib.h>
 #include <string.h>
 #include "block.h"
+#include "gpu.h"
 #include "gradutil.h"
 #include "resid.h"
 
 static int g_act_checkpoint;
-/* When set, drop/recompute every stride-th block (1 = checkpoint every block). */
-static int g_act_ckpt_stride = 1;
+/* Blocks to checkpoint: -1 = all, 0 = none, N > 0 = first N blocks (i < N). */
+static int g_act_ckpt_blocks;
 
 void block_set_act_checkpoint(int on)
 {
 	g_act_checkpoint = on ? 1 : 0;
+	g_act_ckpt_blocks = on ? -1 : 0;
+}
+
+void block_set_act_checkpoint_blocks(int n)
+{
+	if (n == 0) {
+		g_act_checkpoint = 0;
+		g_act_ckpt_blocks = 0;
+	} else {
+		g_act_checkpoint = 1;
+		g_act_ckpt_blocks = n < 0 ? -1 : n;
+	}
+}
+
+int block_act_checkpoint_blocks(void)
+{
+	return g_act_checkpoint ? g_act_ckpt_blocks : 0;
 }
 
 int block_act_checkpoint_enabled(void)
@@ -25,9 +43,9 @@ static int block_ckpt_layer(int i)
 {
 	if (!g_act_checkpoint)
 		return 0;
-	if (g_act_ckpt_stride <= 1)
+	if (g_act_ckpt_blocks < 0)
 		return 1;
-	return (i % g_act_ckpt_stride) == (g_act_ckpt_stride - 1);
+	return i < g_act_ckpt_blocks;
 }
 
 /* S11: free device twins of recomputable activations; keep x_in. */
@@ -577,6 +595,22 @@ int transformer_forward(mat *x, transformer *t)
 }
 
 /*
+** Rerun block b's forward from its saved input for the backward. FP8 then
+** quantizes with the scales the original forward used and commits none, so
+** the backward sees the same rounding as the forward that gave the loss.
+*/
+static int block_recompute(mat *scratch, tblock *b, block_cache *bc)
+{
+	int rc;
+
+	copy_mat(scratch, bc->x_in);
+	gpu_fp8_set_recompute(1);
+	rc = tblock_forward_cache(scratch, b, bc);
+	gpu_fp8_set_recompute(0);
+	return rc;
+}
+
+/*
 ** *dx_out = d(transformer input), in a buffer owned here (valid until the
 ** next call). B4 path: one accumulator for every block, no final copy.
 */
@@ -628,12 +662,9 @@ int transformer_backward_ref(const mat **dx_out, const mat *dout,
 	if (resid_inplace_on()) {
 		/* The first block copies dout into cur (its d_mid copy). */
 		for (i = t->n_blocks - 1; i >= 0; i--) {
-			if (block_ckpt_layer(i)) {
-				copy_mat(scratch, c->bc[i].x_in);
-				if (tblock_forward_cache(scratch, &t->blocks[i],
-				    &c->bc[i]) != 0)
-					return -1;
-			}
+			if (block_ckpt_layer(i)
+			    && block_recompute(scratch, &t->blocks[i], &c->bc[i]) != 0)
+				return -1;
 			if (tblock_backward_impl(cur,
 			    i == t->n_blocks - 1 ? dout : cur, &t->blocks[i],
 			    &c->bc[i], 1) != 0)
@@ -648,13 +679,9 @@ int transformer_backward_ref(const mat **dx_out, const mat *dout,
 	}
 	copy_mat(cur, dout);
 	for (i = t->n_blocks - 1; i >= 0; i--) {
-		if (block_ckpt_layer(i)) {
-			/* Recompute dropped-layer activations from saved x_in. */
-			copy_mat(scratch, c->bc[i].x_in);
-			if (tblock_forward_cache(scratch, &t->blocks[i],
-			    &c->bc[i]) != 0)
-				return -1;
-		}
+		if (block_ckpt_layer(i)
+		    && block_recompute(scratch, &t->blocks[i], &c->bc[i]) != 0)
+			return -1;
 		if (tblock_backward(prev, cur, &t->blocks[i], &c->bc[i]) != 0)
 			return -1;
 		if (block_ckpt_layer(i))

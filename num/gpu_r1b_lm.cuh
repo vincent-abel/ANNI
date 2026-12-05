@@ -107,15 +107,15 @@ __global__ static void r1b_ce_zloss_kernel(ann_real *x, const int *tgt, int V,
 
 /*
 ** Fused BF16 z-loss head (any V, including V = 100k): 2-pass online softmax
-** with optional bias add, CE + z-loss sums, db_head accumulation, and
-** lockstep in-place BF16 delta write over the row's first half (stride 2*V
-** BF16 elems). Because 2*(base + blockDim.x) <= 4*base for every base >=
-** blockDim.x, a __syncthreads() between load and store in each chunk is
-** race-free without holding the row in registers.
+** with optional bias add, CE + z-loss sums, and lockstep in-place BF16 delta
+** write over the row's first half (stride 2*V BF16 elems). Because
+** 2*(base + blockDim.x) <= 4*base for every base >= blockDim.x, a
+** __syncthreads() between load and store in each chunk is race-free without
+** holding the row in registers. db_head is summed afterwards without atomics.
 */
 __global__ static void r1b_ce_zloss_bf16_kernel(ann_real *x, const int *tgt,
-	int V, float two_coef, const ann_real *bias, ann_real *db,
-	float *ce_sum, float *z_sum)
+	int V, float two_coef, const ann_real *bias, float *ce_sum,
+	float *z_sum)
 {
 	__shared__ ann_real sh[EW_BLOCK];
 	ann_real *row = x + (size_t)blockIdx.x * (size_t)V;
@@ -159,7 +159,7 @@ __global__ static void r1b_ce_zloss_bf16_kernel(ann_real *x, const int *tgt,
 	lse = m_blk + logf(s);
 	inv = 1.0f / s;
 	g = 1.0f + two_coef * lse;
-	/* Pass 2: compute delta, accumulate db, write BF16 delta in lockstep. */
+	/* Pass 2: compute delta and write BF16 delta in lockstep. */
 	for (base = 0; base < V; base += blockDim.x) {
 		int j = base + threadIdx.x;
 		float d = 0.0f;
@@ -175,7 +175,6 @@ __global__ static void r1b_ce_zloss_bf16_kernel(ann_real *x, const int *tgt,
 				atomicAdd(ce_sum, -logf(pc));
 				d -= 1.0f;
 			}
-			atomicAdd(&db[j], d);
 		}
 		__syncthreads();
 		if (j < V)
@@ -183,6 +182,25 @@ __global__ static void r1b_ce_zloss_bf16_kernel(ann_real *x, const int *tgt,
 	}
 	if (threadIdx.x == 0)
 		atomicAdd(z_sum, lse * lse);
+}
+
+/*
+** Coalesced, atomic-free column sum of the in-place BF16 delta (stride 2*V
+** BF16 elems) into db[0..V). Replaces rows*V contended atomicAdds on db_head.
+*/
+__global__ static void r1b_col_sum_bf16_add_kernel(ann_real *db,
+	const __nv_bfloat16 *d_bf16, int rows, int V)
+{
+	int j = blockIdx.x * blockDim.x + threadIdx.x;
+	size_t stride = (size_t)V * 2u;
+	float acc = 0.0f;
+	int r;
+
+	if (j >= V)
+		return;
+	for (r = 0; r < rows; r++)
+		acc += __bfloat162float(d_bf16[(size_t)r * stride + (size_t)j]);
+	db[j] += acc;
 }
 
 static float *g_r1b_z_dev;
@@ -401,8 +419,12 @@ extern "C" int gpu_r1b_ce_zloss_bf16(ann_real *logits, const int *tgt,
 	cudaMemsetAsync(g_ce_dev, 0, sizeof(float), g_st);
 	cudaMemsetAsync(g_r1b_z_dev, 0, sizeof(float), g_st);
 	r1b_ce_zloss_bf16_kernel<<<rows, ew_block_for(V), 0, g_st>>>(logits,
-	    (const int *)rt.dev, V, (float)(2.0 * coef), rb.dev, acc->dev,
-	    g_ce_dev, g_r1b_z_dev);
+	    (const int *)rt.dev, V, (float)(2.0 * coef), rb.dev, g_ce_dev,
+	    g_r1b_z_dev);
+	if (ew_launch_ok() != 0)
+		goto bf_late;
+	r1b_col_sum_bf16_add_kernel<<<(V + EW_BLOCK - 1) / EW_BLOCK, EW_BLOCK,
+	    0, g_st>>>(acc->dev, (const __nv_bfloat16 *)logits, rows, V);
 	if (ew_launch_ok() != 0)
 		goto bf_late;
 	acc->dirty = 1;

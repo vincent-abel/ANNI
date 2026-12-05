@@ -38,6 +38,7 @@ WINDOW=${WINDOW:-1024}
 BATCH=${BATCH:-2}
 ACCUM=${ACCUM:-64}
 BUDGET=${BUDGET:-15600000000}
+CKPT_BLOCKS=${CKPT_BLOCKS:-22}
 EXTRA=${EXTRA:-}
 CHECK_SECONDS=${CHECK_SECONDS:-600}
 # Greedy samples of the live model, on the dashboard (OUT.samples.jsonl).
@@ -58,6 +59,7 @@ if [ "${1:-}" = "--validate" ] || [ "${RUN1B_VALIDATE:-}" = 1 ]; then
 	SHAPE="--d-model 768 --heads 6 --d-ff 2048 --blocks 12"
 	BATCH=2
 	ACCUM=16
+	CKPT_BLOCKS=0
 	BUDGET=${VAL_TOKENS:-150000000}
 	SESSION=run1b-val
 	LOGS=logs/run1b-val
@@ -90,7 +92,8 @@ train() {
 	    --lr 3e-4 --lr-schedule wsd --lr-warmup "$WARMUP" \
 	    --decay-frac 0.15 --token-budget "$BUDGET" \
 	    --adam-beta2 0.95 --grad-clip 1.0 --weight-decay 0.1 \
-	    --flash-attn --bf16 --fp8 --cuda-graphs --act-checkpoint --eval-windows 1024 \
+	    --flash-attn --bf16 --fp8 --cuda-graphs \
+	    --act-checkpoint-blocks "$CKPT_BLOCKS" --eval-windows 1024 \
 	    --eval-every-tokens "$EVAL_EVERY" \
 	    --sample-minutes "$SAMPLE_MINUTES" --sample-tokens 32 \
 	    --sample-prompts "The capital of France is|Once upon a time|def fibonacci(n):|Il était une fois" \
@@ -108,7 +111,7 @@ if [ "${1:-}" = "--check" ]; then
 	nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 2 \
 	    > "$LOGS/check_vram.log" &
 	smi=$!
-	timeout "$CHECK_SECONDS" bash -c "$(declare -f train); $(declare -p ANNI SHAPE TRAIN VAL VOCAB WINDOW BATCH ACCUM WARMUP BUDGET EVAL_EVERY EXTRA SAMPLE_MINUTES); \
+	timeout "$CHECK_SECONDS" bash -c "$(declare -f train); $(declare -p ANNI SHAPE TRAIN VAL VOCAB WINDOW BATCH ACCUM CKPT_BLOCKS WARMUP BUDGET EVAL_EVERY EXTRA SAMPLE_MINUTES); \
 	    train --force models/run1b-check.bin" > "$LOGS/check.log" 2>&1 || true
 	kill "$smi"
 	rm -f models/run1b-check.bin models/run1b-check.bin.manifest.json models/run1b-check.bin.samples.jsonl
@@ -127,7 +130,7 @@ if [ "${1:-}" != "--inside" ]; then
 	# overrides on the command line, or the session falls back to defaults.
 	pass=""
 	for v in RUN1B_VALIDATE ANNI DATA_DIR VOCAB TRAIN VAL VAL_TRAIN VAL_TOKENS \
-	    WINDOW BATCH ACCUM BUDGET EXTRA CHECK_SECONDS SAMPLE_MINUTES; do
+	    WINDOW BATCH ACCUM CKPT_BLOCKS BUDGET EXTRA CHECK_SECONDS SAMPLE_MINUTES; do
 		[ -n "${!v+x}" ] && pass+=" $v=$(printf %q "${!v}")"
 	done
 	tmux new-session -d -s "$SESSION" \

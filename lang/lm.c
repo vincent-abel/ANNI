@@ -160,7 +160,7 @@ static mat *reuse_mat(mat **slot, int rows, int cols)
 	if (*slot && (*slot)->rows == rows && (*slot)->cols == cols)
 		return *slot;
 	mat_free(slot);
-	*slot = mat_create(rows, cols);
+	*slot = mat_create_dev(rows, cols);
 	if (*slot)
 		mat_try_pin(*slot);
 	return *slot;
@@ -334,7 +334,8 @@ void lm_zero_grad(lm *model)
 /*
 ** mode 0: upload weight twin; 1: weight host-dirty; 2: grad to host;
 ** 3: pull device-authoritative weight to host (state stays "synced");
-** 4: zero grad on host + device twin (no H2D of zeros later).
+** 4: zero grad on host + device twin (no H2D of zeros later);
+** 5: free grad device twin (inference/eval never runs backward).
 */
 static void wgrad_visit(int mode, mat *w, mat *dw)
 {
@@ -346,8 +347,10 @@ static void wgrad_visit(int mode, mat *w, mat *dw)
 		(void)mat_ensure_host(dw);
 	else if (mode == 3)
 		(void)mat_pull_host(w);
-	else
+	else if (mode == 4)
 		mat_zero_dev(dw);
+	else
+		mat_device_free(dw);
 }
 
 /* Visit every weight/grad mat pair that has a GPU consumer (GEMM/outer). */
@@ -397,6 +400,13 @@ void lm_weights_ensure_host(lm *model)
 void lm_wgrads_zero_device(lm *model)
 {
 	lm_each_wgrad(model, 4);
+}
+
+void lm_wgrads_free_device(lm *model)
+{
+	lm_each_wgrad(model, 5);
+	if (model && model->embed && !model->embed->tied)
+		mat_device_free(model->embed->dtable);
 }
 
 void lm_grads_ensure_host(lm *model)
@@ -1377,9 +1387,11 @@ int lm_graph_step(lm *model, lm_cache *c, mat *dh, const int *ids, int B,
 		gpu_graph_destroy();
 		gpu_grad_twins_clear();
 		if (++g_graph.fails == LM_GRAPH_MAX_FAILS) {
-			fprintf(stderr, "cuda graphs: capture failed %d times, "
+			const char *why = gpu_graph_last_error();
+
+			fprintf(stderr, "cuda graphs: capture failed %d times%s%s%s, "
 			    "training on without graphs (ANN_GRAPH_DEBUG=1 says why)\n",
-			    LM_GRAPH_MAX_FAILS);
+			    LM_GRAPH_MAX_FAILS, why[0] ? " (" : "", why, why[0] ? ")" : "");
 			gpu_graph_set_mode(0);
 		}
 	}
@@ -1427,10 +1439,16 @@ size_t lm_packed_bytes(int B, int T, int vocab_size)
 	** no T×T HBM — only B·H·T logsumexp (~scores/T). Non-flash keeps
 	** scores × live layers (or ×N_BLOCKS without ckpt).
 	*/
-	/* Stride-2 checkpoint keeps ~half the layers live (+1 working). */
-	live_blocks = block_act_checkpoint_enabled()
-	    ? ((double)LM_N_BLOCKS * 0.5 + 1.0)
-	    : (double)LM_N_BLOCKS;
+	{
+		int n_ckpt = block_act_checkpoint_blocks();
+
+		if (n_ckpt == 0)
+			live_blocks = (double)LM_N_BLOCKS;
+		else if (n_ckpt < 0 || n_ckpt >= LM_N_BLOCKS)
+			live_blocks = 2.0;
+		else
+			live_blocks = (double)(LM_N_BLOCKS - n_ckpt) + 1.0;
+	}
 	bytes = per_layer_acts * live_blocks;
 	if (attn_flash_enabled())
 		bytes += (double)B * LM_N_HEADS * (double)T;	/* Lstat only */
@@ -1475,41 +1493,35 @@ int lm_batch_auto(int T, int vocab_size, size_t free_bytes, double frac,
 ** row_nll[b * (T - 1) + t] = CE of token t + 1 of window b. -1 = not
 ** applicable (host head, no GPU, B == 1): use lm_nll.
 */
+#define NLL_HEAD_CHUNK	1024
+
 int lm_nll_rows_packed(lm *model, lm_cache *c, const int *ids, int B, int T,
 	float *row_nll)
 {
-	mat *hc;
-	mat *lg;
+	mat *hc = NULL;
+	mat *lg = NULL;
 	mat lg_view;
 	int lg_owned = 0;
-	int *tgt;
+	int *tgt = NULL;
 	ann_real *dp;
 	int rows;
+	int chunk;
+	int off;
 	int V;
 	int b;
 	int t;
-	int rc;
+	int rc = -1;
 
 	if (!model || !c || !ids || !row_nll || B <= 1 || T < 2 || c->B != B
 	    || c->T != T || !gpu_available())
 		return -1;
 	V = model->vocab_size;
 	rows = B * (T - 1);
-	hc = mat_create_dev(rows, LM_D_MODEL);
-	if (g_ce_delta && g_ce_delta->d_data && g_ce_delta->rows >= rows
-	    && g_ce_delta->cols == V) {
-		lg_view = *g_ce_delta;
-		lg_view.rows = rows;
-		lg = &lg_view;
-	} else {
-		lg = mat_create_dev(rows, V);
-		lg_owned = 1;
-	}
-	tgt = malloc((size_t)rows * sizeof(int));
-	rc = -1;
-	if (!hc || !lg || !tgt)
-		goto out;
 	if (lm_forward_cache_packed(model, ids, B, T, c) != 0)
+		goto out;
+	hc = mat_create_dev(rows, LM_D_MODEL);
+	tgt = malloc((size_t)rows * sizeof(int));
+	if (!hc || !tgt)
 		goto out;
 	if (!c->hidden->d_data || c->hidden->on_device == MAT_DEV_HOST
 	    || !hc->d_data
@@ -1520,15 +1532,40 @@ int lm_nll_rows_packed(lm *model, lm_cache *c, const int *ids, int B, int T,
 	for (b = 0; b < B; b++)
 		for (t = 0; t < T - 1; t++)
 			tgt[b * (T - 1) + t] = ids[b * T + t + 1];
-	if (mat_mul(lg, hc, model->w_head) != 0)
+	if (g_ce_delta && g_ce_delta->d_data && g_ce_delta->rows >= rows
+	    && g_ce_delta->cols == V) {
+		lg_view = *g_ce_delta;
+		lg_view.rows = rows;
+		lg = &lg_view;
+		chunk = rows;
+	} else {
+		chunk = rows < NLL_HEAD_CHUNK ? rows : NLL_HEAD_CHUNK;
+		lg = mat_create_dev(chunk, V);
+		lg_owned = 1;
+	}
+	if (!lg)
 		goto out;
-	dp = mat_compute_ptr(lg);
-	if (!dp || dp != lg->d_data
-	    || gpu_bias_row_add(dp, model->b_head->data, rows, V) != 0)
-		goto out;
-	mat_mark_written(lg, dp);
-	if (gpu_ce_nll_rows(dp, tgt, rows, V, row_nll) != 0)
-		goto out;
+	for (off = 0; off < rows; off += chunk) {
+		int cur = rows - off < chunk ? rows - off : chunk;
+		mat hc_sub;
+		mat lg_sub;
+
+		hc_sub.data = NULL;
+		hc_sub.d_data = hc->d_data + (size_t)off * (size_t)LM_D_MODEL;
+		hc_sub.rows = cur;
+		hc_sub.cols = LM_D_MODEL;
+		hc_sub.on_device = MAT_DEV_DEVICE;
+		lg_sub = *lg;
+		lg_sub.rows = cur;
+		if (mat_mul(&lg_sub, &hc_sub, model->w_head) != 0)
+			goto out;
+		dp = mat_compute_ptr(&lg_sub);
+		if (!dp || dp != lg_sub.d_data
+		    || gpu_bias_row_add(dp, model->b_head->data, cur, V) != 0)
+			goto out;
+		if (gpu_ce_nll_rows(dp, tgt + off, cur, V, row_nll + off) != 0)
+			goto out;
+	}
 	rc = 0;
 out:
 	mat_free(&hc);

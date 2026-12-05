@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gpu.h"
 #include "lm_serialize.h"
 
 static int write_i32(FILE *fp, int v)
@@ -26,17 +27,63 @@ static int read_real(FILE *fp, ann_real *v)
 	return fread(v, sizeof(ann_real), 1, fp) == 1 ? 0 : -1;
 }
 
+#define WRITE_MAT_CHUNK	((size_t)1 << 20)	/* 1M scalars (4 MB staging) */
+
 static int write_mat(FILE *fp, const mat *m)
 {
-	int n;
+	size_t n;
 
-	if (!m || !m->data)
+	if (!m || m->rows <= 0 || m->cols <= 0 || (!m->data && !m->d_data))
 		return -1;
 	if (write_i32(fp, m->rows) != 0 || write_i32(fp, m->cols) != 0)
 		return -1;
-	(void)mat_pull_host((mat *)m);	/* A1: weights may live on the device */
-	n = m->rows * m->cols;
-	return fwrite(m->data, sizeof(ann_real), (size_t)n, fp) == (size_t)n ? 0 : -1;
+	n = (size_t)m->rows * (size_t)m->cols;
+	if (m->d_data && (m->on_device == MAT_DEV_DEVICE
+	    || m->on_device == MAT_DEV_ALIASED)) {
+		size_t chunk = n < WRITE_MAT_CHUNK ? n : WRITE_MAT_CHUNK;
+		ann_real *buf = malloc(chunk * sizeof(ann_real));
+		int bf16 = -1;
+		size_t off;
+
+		if (!buf)
+			return -1;
+		for (off = 0; off < n; off += chunk) {
+			size_t cur = n - off < chunk ? n - off : chunk;
+
+			if (bf16 < 0) {
+				int prc = m->on_device == MAT_DEV_ALIASED
+				    ? gpu_adam_pull_bf16_wt(buf, m->d_data, cur)
+				    : 1;
+
+				if (prc < 0) {
+					free(buf);
+					return -1;
+				}
+				bf16 = (prc == 0);
+			} else if (bf16) {
+				if (gpu_adam_pull_bf16_wt(buf,
+				    (const ann_real *)((const char *)m->d_data
+				    + off * 2u), cur) != 0) {
+					free(buf);
+					return -1;
+				}
+			}
+			if (!bf16 && gpu_memcpy_d2h(buf, m->d_data + off,
+			    cur * sizeof(ann_real)) != 0) {
+				free(buf);
+				return -1;
+			}
+			if (fwrite(buf, sizeof(ann_real), cur, fp) != cur) {
+				free(buf);
+				return -1;
+			}
+		}
+		free(buf);
+		return 0;
+	}
+	if (!m->data)
+		return -1;
+	return fwrite(m->data, sizeof(ann_real), n, fp) == n ? 0 : -1;
 }
 
 static int read_mat_into(FILE *fp, mat *m)
@@ -47,7 +94,7 @@ static int read_mat_into(FILE *fp, mat *m)
 
 	if (read_i32(fp, &rows) != 0 || read_i32(fp, &cols) != 0)
 		return -1;
-	if (!m || rows != m->rows || cols != m->cols)
+	if (!m || !m->data || rows != m->rows || cols != m->cols)
 		return -1;
 	n = rows * cols;
 	mat_host_dirty(m);	/* host write: any device twin is stale */
@@ -67,7 +114,7 @@ static int read_vec_into(FILE *fp, vec *v)
 {
 	int n;
 
-	if (read_i32(fp, &n) != 0 || !v || n != v->n)
+	if (read_i32(fp, &n) != 0 || !v || !v->data || n != v->n)
 		return -1;
 	return fread(v->data, sizeof(ann_real), (size_t)n, fp) == (size_t)n ? 0 : -1;
 }
@@ -297,7 +344,8 @@ int lm_save(const lm *model, const char *path)
 	rc = write_weights(fp, model);
 	if (rc == 0)
 		rc = write_i32(fp, 0); /* no adam section */
-	fclose(fp);
+	if (fclose(fp) != 0)
+		rc = -1;
 	return rc;
 }
 
@@ -325,49 +373,6 @@ lm *lm_load(const char *path)
 }
 
 /*
-** m and v interleaved per slot, as 4-byte pairs. One fwrite per value cost
-** 370 M calls (7-10 s with the GPU idle): the same bytes go out through a
-** 16 MB staging buffer instead. ANN_CKPT_CHUNKED=0 restores the per-value
-** writes (used to check the bytes are identical).
-*/
-#define ADAM_CHUNK	(1 << 21)	/* slots per fwrite */
-
-static int write_adam_slots(FILE *fp, const lm_adam *opt)
-{
-	const char *e = getenv("ANN_CKPT_CHUNKED");
-	ann_real *buf;
-	int i;
-	int k;
-	int n;
-
-	if (e && e[0] == '0') {
-		for (i = 0; i < opt->n; i++) {
-			if (write_real(fp, opt->slots[i].m) != 0
-			    || write_real(fp, opt->slots[i].v) != 0)
-				return -1;
-		}
-		return 0;
-	}
-	buf = malloc((size_t)ADAM_CHUNK * 2 * sizeof(ann_real));
-	if (!buf)
-		return -1;
-	for (i = 0; i < opt->n; i += n) {
-		n = opt->n - i < ADAM_CHUNK ? opt->n - i : ADAM_CHUNK;
-		for (k = 0; k < n; k++) {
-			buf[2 * k] = opt->slots[i + k].m;
-			buf[2 * k + 1] = opt->slots[i + k].v;
-		}
-		if (fwrite(buf, sizeof(ann_real), (size_t)n * 2, fp)
-		    != (size_t)n * 2) {
-			free(buf);
-			return -1;
-		}
-	}
-	free(buf);
-	return 0;
-}
-
-/*
 ** Written to PATH.tmp and renamed over PATH, so a crash mid-save leaves the
 ** previous checkpoint intact.
 */
@@ -389,9 +394,7 @@ int lm_save_checkpoint(const lm *model, const lm_adam *opt, int epoch, int step,
 	    || write_i32(fp, 1) != 0 || write_i32(fp, epoch) != 0
 	    || write_i32(fp, step) != 0 || write_i32(fp, opt->t) != 0
 	    || write_i32(fp, opt->n) != 0;
-	if (!bad)
-		lm_adam_sync_host((lm_adam *)opt);
-	if (!bad && write_adam_slots(fp, opt) != 0)
+	if (!bad && lm_adam_write_mv(opt, fp) != 0)
 		bad = 1;
 	if (fclose(fp) != 0)
 		bad = 1;
@@ -618,7 +621,6 @@ lm *lm_load_checkpoint(const char *path, lm_adam **opt_out, int *epoch_out,
 	int step;
 	int t;
 	int n;
-	int i;
 
 	if (!path)
 		return NULL;
@@ -649,14 +651,11 @@ lm *lm_load_checkpoint(const char *path, lm_adam **opt_out, int *epoch_out,
 		return NULL;
 	}
 	opt->t = t;
-	for (i = 0; i < n; i++) {
-		if (read_real(fp, &opt->slots[i].m) != 0
-		    || read_real(fp, &opt->slots[i].v) != 0) {
-			lm_adam_free(&opt);
-			lm_free(&model);
-			fclose(fp);
-			return NULL;
-		}
+	if (lm_adam_read_mv(opt, fp) != 0) {
+		lm_adam_free(&opt);
+		lm_free(&model);
+		fclose(fp);
+		return NULL;
 	}
 	fclose(fp);
 	if (opt_out)

@@ -60,6 +60,7 @@ static cudaStream_t g_st;
 static unsigned long g_dev_free_gen;
 static int g_capture_bad;
 static int g_graph_mode;	/* gpu_graph_set_mode: lm_graph_step is in use */
+static char g_graph_last_err[192];
 
 static int capturing_now(void)
 {
@@ -86,6 +87,9 @@ static int graph_debug_on(void)
 
 static void capture_refuse(const char *what, int line)
 {
+	if (!g_capture_bad && g_graph_last_err[0] == '\0')
+		snprintf(g_graph_last_err, sizeof(g_graph_last_err),
+		    "%s at gpu_cuda.cu:%d", what, line);
 	if (graph_debug_on() && !g_capture_bad) {
 		fprintf(stderr, "[graph] capture refused: %s at gpu_cuda.cu:%d\n",
 		    what, line);
@@ -223,7 +227,14 @@ static void *g_lt_workspace;
 static size_t g_lt_workspace_bytes;
 static pthread_mutex_t g_gemm_mu = PTHREAD_MUTEX_INITIALIZER;
 #define LT_WS_BYTES	(128ull * 1024ull * 1024ull)
-#define LT_ALGO_CACHE	128	/* (shape, ld, alignment) keys of a training step: well under */
+/*
+** (shape, ld, alignment) keys. Weights inside the Adam flat sit at their
+** parameter's offset, so each layer's GEMMs can get their own alignment and
+** key: the 1B shape (30 blocks) needs several hundred. A full cache used to
+** overwrite slot 0 for every new key, so two keys evicted each other on
+** every microbatch and the graph capture met an uncached key (refused).
+*/
+#define LT_ALGO_CACHE	1024
 typedef struct {
 	int		M, N, K;
 	int		opa, opb;
@@ -233,6 +244,7 @@ typedef struct {
 	int		obf;	/* C / D in BF16 instead of FP32 */
 	int		lda, ldb, ldc;
 	int		valid;
+	int		no_algo;	/* cached miss: no Lt heuristic fits */
 	int		handles;
 	cublasLtMatmulAlgo_t algo;
 	cublasLtMatmulDesc_t desc;
@@ -463,11 +475,23 @@ static int cublas_lt_gemm_half(cublasOperation_t opa, cublasOperation_t opb,
 		if (slot < 0 && !e->valid)
 			slot = i;
 	}
-	if (slot < 0)
-		slot = 0;
+	if (slot < 0) {
+		static int rr;
+		static int warned;
+
+		slot = rr++ % LT_ALGO_CACHE;
+		if (!warned++)
+			fprintf(stderr, "[lt] algorithm cache full (%d keys): evicting round robin\n",
+			    LT_ALGO_CACHE);
+	}
 	e = &g_lt_algo[slot];
 
 	/* Reuse Lt handles. Creating them per GEMM is slower than a short GEMM. */
+	if (e->valid && e->no_algo && e->M == M && e->N == N && e->K == K
+	    && e->opa == (int)opa && e->opb == (int)opb && e->bf16 == bf16
+	    && e->fp8 == 0 && e->epi == epi_i && e->obf == out_bf16
+	    && e->align == ak && e->lda == lda && e->ldb == ldb && e->ldc == ldc)
+		return -1;
 	if (e->handles && e->valid && e->M == M && e->N == N && e->K == K
 	    && e->opa == (int)opa && e->opb == (int)opb && e->bf16 == bf16
 	    && e->fp8 == 0 && e->epi == epi_i && e->obf == out_bf16
@@ -602,7 +626,24 @@ static int cublas_lt_gemm_half(cublasOperation_t opa, cublasOperation_t opb,
 		** scratch would be a cudaMalloc: refuse the capture instead.
 		*/
 		if (capturing_now()) {
-			capture_refuse("cuBLASLt algorithm chosen inside a capture", __LINE__);
+			{
+				static char why[200];
+				int j;
+
+				snprintf(why, sizeof(why), "cuBLASLt algorithm chosen inside a capture "
+				    "(%d x %d x %d op %d%d epi %d obf %d align %x ld %d %d %d)",
+				    M, N, K, (int)opa, (int)opb, epi_i, out_bf16, ak, lda, ldb, ldc);
+				if (graph_debug_on())
+					for (j = 0; j < LT_ALGO_CACHE; j++)
+						if (g_lt_algo[j].valid && g_lt_algo[j].M == M
+						    && g_lt_algo[j].N == N && g_lt_algo[j].K == K)
+							fprintf(stderr, "[graph]   cached: op %d%d epi %d obf %d align %x ld %d %d %d fp8 %d no_algo %d\n",
+							    g_lt_algo[j].opa, g_lt_algo[j].opb, g_lt_algo[j].epi,
+							    g_lt_algo[j].obf, g_lt_algo[j].align, g_lt_algo[j].lda,
+							    g_lt_algo[j].ldb, g_lt_algo[j].ldc, g_lt_algo[j].fp8,
+							    g_lt_algo[j].no_algo);
+				capture_refuse(why, __LINE__);
+			}
 			cublasLtMatmulPreferenceDestroy(pref);
 			cublasLtMatrixLayoutDestroy(layoutC);
 			cublasLtMatrixLayoutDestroy(layoutB);
@@ -622,6 +663,14 @@ static int cublas_lt_gemm_half(cublasOperation_t opa, cublasOperation_t opb,
 		st = cublasLtMatmulAlgoGetHeuristic(g_cublaslt, op, layoutA,
 		    layoutB, layoutC, layoutC, pref, 16, heurs, &returned);
 		if (st != CUBLAS_STATUS_SUCCESS || returned < 1) {
+			e->M = M; e->N = N; e->K = K;
+			e->opa = (int)opa; e->opb = (int)opb;
+			e->bf16 = bf16; e->fp8 = 0; e->epi = epi_i;
+			e->obf = out_bf16; e->align = ak;
+			e->lda = lda; e->ldb = ldb; e->ldc = ldc;
+			e->handles = 0;
+			e->no_algo = 1;
+			e->valid = 1;
 			cublasLtMatmulPreferenceDestroy(pref);
 			cublasLtMatrixLayoutDestroy(layoutC);
 			cublasLtMatrixLayoutDestroy(layoutB);
@@ -648,8 +697,10 @@ static int cublas_lt_gemm_half(cublasOperation_t opa, cublasOperation_t opb,
 
 			if (cudaMalloc(&time_D, d_bytes) == cudaSuccess)
 				time_D_owned = 1;
-			else
+			else {
+				(void)cudaGetLastError();
 				time_D = NULL;
+			}
 		}
 		/*
 		** ANN_LT_HEURISTIC=1 skips the timing and takes the first
@@ -751,6 +802,14 @@ static int cublas_lt_gemm_half(cublasOperation_t opa, cublasOperation_t opb,
 			}
 		}
 		if (best_i < 0) {
+			e->M = M; e->N = N; e->K = K;
+			e->opa = (int)opa; e->opb = (int)opb;
+			e->bf16 = bf16; e->fp8 = 0; e->epi = epi_i;
+			e->obf = out_bf16; e->align = ak;
+			e->lda = lda; e->ldb = ldb; e->ldc = ldc;
+			e->handles = 0;
+			e->no_algo = 1;
+			e->valid = 1;
 			cublasLtMatmulPreferenceDestroy(pref);
 			cublasLtMatrixLayoutDestroy(layoutC);
 			cublasLtMatrixLayoutDestroy(layoutB);
@@ -793,6 +852,7 @@ static int cublas_lt_gemm_half(cublasOperation_t opa, cublasOperation_t opb,
 		e->layoutC = layoutC;
 		e->bias = bias_dev;
 		e->handles = 1;
+		e->no_algo = 0;
 		e->valid = 1;
 	}
 	st = cublasLtMatmul(g_cublaslt, op, alpha, B, layoutA, A, layoutB, beta,
@@ -839,7 +899,7 @@ typedef struct {
 	int		e5m2;
 } fp8_wt_slot;
 static fp8_wt_slot g_fp8_wt[FP8_WT_SLOTS];
-#define FP8_ALGO_CACHE	64
+#define FP8_ALGO_CACHE	256
 typedef struct {
 	int		M, N, K;
 	int		opa, opb;
@@ -848,6 +908,7 @@ typedef struct {
 	int		epi;
 	int		obf;
 	int		valid;
+	int		no_algo;	/* cached miss: no FP8 heuristic fits */
 	int		handles;
 	cublasLtMatmulAlgo_t algo;
 	cublasLtMatmulDesc_t desc;
@@ -1238,6 +1299,33 @@ static void fp8_act_reset_all(void)
 #define FP8_SCALE_CUR(e)	((e)->scale + (e)->cur)
 #define FP8_SCALE_NEXT(e)	((e)->scale + ((e)->cur ^ 1))
 
+/*
+** --act-checkpoint recompute: the forward rerun inside the backward must
+** quantize each activation with the scale its original forward used, or the
+** backward differentiates a differently rounded forward than the one that
+** gave the loss. A normal forward snapshots the scale it quantizes with into
+** the slot's second float (cur is always 0 for activation slots); the
+** recompute reads that snapshot and commits no new scale.
+*/
+static int g_fp8_recompute;
+
+extern "C" void gpu_fp8_set_recompute(int on)
+{
+	g_fp8_recompute = on ? 1 : 0;
+}
+
+static float *fp8_fwd_scale(fp8_act_slot *as)
+{
+	if (!as)
+		return NULL;
+	if (g_fp8_recompute)
+		return as->scale + 1;
+	if (cudaMemcpyAsync(as->scale + 1, as->scale, sizeof(float),
+	    cudaMemcpyDeviceToDevice, g_st) != cudaSuccess)
+		return NULL;
+	return as->scale;
+}
+
 /* The scale pointer of the LN output being quantized by the one-pass kernel. */
 static float *g_fp8_hot_scale;
 
@@ -1258,7 +1346,9 @@ static int fp8_hot_prepare(int n, const void *key, __nv_fp8_storage_t **buf,
 		return -1;
 	if (cudaMemsetAsync(g_fp8_hot_amax, 0, sizeof(float), g_st) != cudaSuccess)
 		return -1;
-	g_fp8_hot_scale = FP8_SCALE_CUR(as);
+	g_fp8_hot_scale = fp8_fwd_scale(as);
+	if (!g_fp8_hot_scale)
+		return -1;
 	*buf = (__nv_fp8_storage_t *)g_fp8_hot_buf;
 	*scale = g_fp8_hot_scale;
 	*amax = g_fp8_hot_amax;
@@ -1278,6 +1368,11 @@ static void fp8_hot_finish(void)
 {
 	if (!g_fp8_hot_scale || !g_fp8_hot_amax)
 		return;
+	if (g_fp8_recompute) {
+		g_fp8_hot_src = NULL;
+		g_fp8_hot_n = 0;
+		return;
+	}
 	amax_to_scale_kernel<<<1, 1, 0, g_st>>>(g_fp8_hot_scale, g_fp8_hot_amax, 448.f);
 	g_fp8_hot_src = NULL;
 	g_fp8_hot_n = 0;
@@ -1494,7 +1589,7 @@ static const void *adam_bf16_only_ptr(const ann_real *p, size_t n);
 
 static void fp8_act_scale_commit(float *scale, int e5m2)
 {
-	if (!scale || !g_fp8_amax_buf)
+	if (!scale || !g_fp8_amax_buf || g_fp8_recompute)
 		return;
 	amax_to_scale_kernel<<<1, 1, 0, g_st>>>(scale, g_fp8_amax_buf,
 	    fp8_max_finite(e5m2));
@@ -1502,7 +1597,7 @@ static void fp8_act_scale_commit(float *scale, int e5m2)
 
 static void fp8_act_scale_commit_buf(float *scale, float *amax_buf, int e5m2)
 {
-	if (!scale || !amax_buf)
+	if (!scale || !amax_buf || g_fp8_recompute)
 		return;
 	amax_to_scale_kernel<<<1, 1, 0, g_st>>>(scale, amax_buf,
 	    fp8_max_finite(e5m2));
@@ -1560,6 +1655,7 @@ static int fp8_wt_get_ex(const ann_real *fp32, int rows, int cols,
 		if (cudaMalloc(&e->fp8, n) != cudaSuccess
 		    || cudaMalloc((void **)&e->scale, sizeof(float))
 		    != cudaSuccess) {
+			(void)cudaGetLastError();
 			if (e->fp8)
 				cudaFree(e->fp8);
 			if (e->scale)
@@ -1575,6 +1671,7 @@ static int fp8_wt_get_ex(const ann_real *fp32, int rows, int cols,
 			cudaFree(e->fp8);
 			e->fp8 = NULL;
 			if (cudaMalloc(&e->fp8, n) != cudaSuccess) {
+				(void)cudaGetLastError();
 				e->fp32 = NULL;
 				return -1;
 			}
@@ -1649,14 +1746,27 @@ static int cublas_lt_gemm_fp8_out_cd(cublasOperation_t opa, cublasOperation_t op
 		if (slot < 0 && !e->valid)
 			slot = i;
 	}
-	if (slot < 0)
-		slot = 0;
+	if (slot < 0) {
+		static int rr;
+		static int warned;
+
+		slot = rr++ % FP8_ALGO_CACHE;
+		if (!warned++)
+			fprintf(stderr, "[lt] FP8 algorithm cache full (%d keys): evicting round robin\n",
+			    FP8_ALGO_CACHE);
+	}
 	e = &g_fp8_algo[slot];
 
 	/*
 	** Descriptor create/destroy is slower than the FP8 GEMM. Keep the
 	** handles on the shape slot and only refresh scale pointers.
 	*/
+	if (e->valid && e->no_algo && e->M == M && e->N == N && e->K == K
+	    && e->opa == (int)opa && e->opb == (int)opb
+	    && e->dt_a == (int)dt_B && e->dt_b == (int)dt_A
+	    && e->obf == out_bf16 && e->lda == lda && e->ldb == ldb
+	    && e->ldc == ldc)
+		return -1;
 	if (e->handles && e->valid && e->M == M && e->N == N && e->K == K
 	    && e->opa == (int)opa && e->opb == (int)opb
 	    && e->dt_a == (int)dt_B && e->dt_b == (int)dt_A
@@ -1751,6 +1861,14 @@ static int cublas_lt_gemm_fp8_out_cd(cublasOperation_t opa, cublasOperation_t op
 		st = cublasLtMatmulAlgoGetHeuristic(g_cublaslt, op, layoutA,
 		    layoutB, layoutC, layoutC, pref, 8, heurs, &returned);
 		if (st != CUBLAS_STATUS_SUCCESS || returned < 1) {
+			e->M = M; e->N = N; e->K = K;
+			e->opa = (int)opa; e->opb = (int)opb;
+			e->dt_a = (int)dt_B; e->dt_b = (int)dt_A;
+			e->obf = out_bf16;
+			e->lda = lda; e->ldb = ldb; e->ldc = ldc;
+			e->handles = 0;
+			e->no_algo = 1;
+			e->valid = 1;
 			cublasLtMatmulPreferenceDestroy(pref);
 			cublasLtMatrixLayoutDestroy(layoutC);
 			cublasLtMatrixLayoutDestroy(layoutB);
@@ -1771,8 +1889,10 @@ static int cublas_lt_gemm_fp8_out_cd(cublasOperation_t opa, cublasOperation_t op
 				if (cudaMalloc(&time_D, (size_t)M * (size_t)ldc
 				    * (out_bf16 ? 2u : sizeof(float))) == cudaSuccess)
 					time_D_owned = 1;
-				else
+				else {
+					(void)cudaGetLastError();
 					time_D = NULL;
+				}
 			}
 			if (time_D && cudaStreamIsCapturing(g_st, &cs) == cudaSuccess
 			    && cs == cudaStreamCaptureStatusNone
@@ -1819,6 +1939,14 @@ static int cublas_lt_gemm_fp8_out_cd(cublasOperation_t opa, cublasOperation_t op
 			}
 		}
 		if (best_i < 0) {
+			e->M = M; e->N = N; e->K = K;
+			e->opa = (int)opa; e->opb = (int)opb;
+			e->dt_a = (int)dt_B; e->dt_b = (int)dt_A;
+			e->obf = out_bf16;
+			e->lda = lda; e->ldb = ldb; e->ldc = ldc;
+			e->handles = 0;
+			e->no_algo = 1;
+			e->valid = 1;
 			cublasLtMatmulPreferenceDestroy(pref);
 			cublasLtMatrixLayoutDestroy(layoutC);
 			cublasLtMatrixLayoutDestroy(layoutB);
@@ -1846,6 +1974,7 @@ static int cublas_lt_gemm_fp8_out_cd(cublasOperation_t opa, cublasOperation_t op
 		e->scale_a = scale_A;
 		e->scale_b = scale_B;
 		e->handles = 1;
+		e->no_algo = 0;
 		e->valid = 1;
 	}
 	st = cublasLtMatmul(g_cublaslt, op, alpha, B, layoutA, A, layoutB, beta,
@@ -1932,8 +2061,12 @@ static const void *adam_bf16_only_ptr(const ann_real *p, size_t n)
 
 extern "C" void gpu_adam_set_bf16_flat(void *bf16, const ann_real *fp32, int n)
 {
-	if (bf16 != g_adam_bf16)
+	if (bf16 != g_adam_bf16) {
 		qkv_wt_forget_all();
+#if CUDART_VERSION >= 12000 && defined(ANN_CUBLAS)
+		fp8_act_reset_all();
+#endif
+	}
 	g_adam_bf16 = bf16;
 	g_adam_fp32 = fp32;
 	g_adam_bf16_only = (bf16 && !fp32 && n > 0) ? 1 : 0;
@@ -1945,29 +2078,38 @@ extern "C" int gpu_adam_pull_bf16_wt(ann_real *host_dst,
 {
 	const void *p16;
 	unsigned short *tmp;
-	size_t i;
+	const size_t chunk = (size_t)4 * 1024 * 1024;	/* 8 MB staging */
+	size_t cap;
+	size_t off;
 
 	if (!host_dst || n == 0)
 		return -1;
 	p16 = adam_bf16_only_ptr(dev_ptr, n);
 	if (!p16)
 		return 1;
-	tmp = (unsigned short *)malloc(n * sizeof(unsigned short));
+	cap = n < chunk ? n : chunk;
+	tmp = (unsigned short *)malloc(cap * sizeof(unsigned short));
 	if (!tmp)
 		return -1;
 	if (g_st)
 		(void)cudaStreamSynchronize(g_st);
-	if (cudaMemcpy(tmp, p16, n * sizeof(unsigned short),
-	    cudaMemcpyDeviceToHost) != cudaSuccess) {
-		free(tmp);
-		return -1;
-	}
-	for (i = 0; i < n; i++) {
-		unsigned int u = ((unsigned int)tmp[i]) << 16;
-		float f;
+	for (off = 0; off < n; off += cap) {
+		size_t m = n - off < cap ? n - off : cap;
+		size_t i;
 
-		memcpy(&f, &u, sizeof(f));
-		host_dst[i] = f;
+		if (cudaMemcpy(tmp, (const char *)p16 + off * 2u,
+		    m * sizeof(unsigned short), cudaMemcpyDeviceToHost)
+		    != cudaSuccess) {
+			free(tmp);
+			return -1;
+		}
+		for (i = 0; i < m; i++) {
+			unsigned int u = ((unsigned int)tmp[i]) << 16;
+			float f;
+
+			memcpy(&f, &u, sizeof(f));
+			host_dst[off + i] = f;
+		}
 	}
 	free(tmp);
 	return 0;
@@ -2589,7 +2731,7 @@ static int cublas_gemm_rm_ha(ann_real *dC, const ann_real *dA, const ann_real *d
 		if (!hot) {
 			fp8_act_slot *as = fp8_act_scale(dB, 0);
 			if (as)
-				act_scale = FP8_SCALE_CUR(as);
+				act_scale = fp8_fwd_scale(as);
 		}
 		if (!hot)
 			hA_tw = act_bf16_get(dA, (int)nA);
@@ -2762,7 +2904,7 @@ static int cublas_gemm_rm_epi_res(ann_real *dC, const ann_real *dA,
 		if (!hot) {
 			fp8_act_slot *as = fp8_act_scale(dB, 0);
 			if (as)
-				act_scale = FP8_SCALE_CUR(as);
+				act_scale = fp8_fwd_scale(as);
 		}
 		if (!hot)
 			hA_tw = act_bf16_get(dA, (int)nA);
@@ -4602,6 +4744,9 @@ extern "C" void gpu_host_forget(const void *host)
 	}
 	pthread_mutex_lock(&g_ew_mu);
 	devvec_forget(host);
+#if CUDART_VERSION >= 12000 && defined(ANN_CUBLAS)
+	fp8_act_forget(host);
+#endif
 	for (i = 0; i < BIAS_CACHE_SLOTS; i++) {
 		if (g_bias_cache[i].host == host) {
 			if (g_bias_cache[i].dev)
@@ -7741,55 +7886,150 @@ extern "C" int gpu_attn_qkv_bwd(mat *dx, mat *dwq, mat *dwk, mat *dwv,
 	pthread_mutex_lock(&g_gemm_mu);
 	/* x_in's BF16 twin (the LayerNorm output may exist only as BF16). */
 	hx = act_bf16_get(px, (int)nx);
-	if (!hx && ensure_half_buf(&g_half_A, &g_half_A_cap, nx * 2) == 0
-	    && half_wt_convert(g_half_A, px, (int)nx, 1) == 0)
-		hx = g_half_A;
-	for (i = 0; i < 3; i++)
-		hw[i] = half_wt_get(pw[i], (size_t)D * (size_t)D, 1);
-	if (hw[0] && hw[1] && hw[2])
-		wqkv = qkv_wt_get(hw[0], hw[1], hw[2], D);
-	rc = hx ? 0 : -1;
-	/* dgrad: dx = G [Wq|Wk|Wv]^T, G and the packed weights both of row stride 3 D. */
-	if (rc == 0 && wqkv)
-		rc = cublas_gemm_ex_bf16(CUBLAS_OP_T, CUBLAS_OP_N, D, N, 3 * D,
-		    &one, wqkv, 3 * D, g16, 3 * D, &zero, pdx, D);
-	else if (rc == 0) {
-		/* no packed weights (weights outside the Adam flat): per block, accumulating */
-		for (i = 0; i < 3 && rc == 0; i++) {
-			const void *hwi = hw[i];
+	rc = 0;
+	{
+		int dgrad_done = 0;
+		int wgrad_done = 0;
 
-			if (!hwi) {
-				if (ensure_half_buf(&g_half_B, &g_half_B_cap,
-				    (size_t)D * D * 2) != 0
-				    || half_wt_convert(g_half_B, pw[i], D * D, 1) != 0) {
-					rc = -1;
+#if CUDART_VERSION >= 12000
+		/* FP8 dgrad: dx = sum_i G_i W_i^T (skips 424 MB BF16 qkv_wt cache). */
+		if (g_fp8_dgrad && g_fp8_dgrad_fail < 8
+		    && (D & 15) == 0 && (N & 15) == 0
+		    && fp8_scales_ensure() == 0
+		    && ensure_fp8_buf(&g_fp8_A, &g_fp8_A_cap, nx) == 0) {
+			void *wt_fp8[3] = { NULL, NULL, NULL };
+			float *wt_sc[3] = { NULL, NULL, NULL };
+			fp8_act_slot *as[3] = { NULL, NULL, NULL };
+			int ok8 = 1;
+
+			for (i = 0; i < 3 && ok8; i++) {
+				as[i] = fp8_act_scale(pw[i], 1);
+				if (!as[i] || fp8_wt_get_ex(pw[i], D, D, 0, 0,
+				    &wt_fp8[i], &wt_sc[i]) != 0)
+					ok8 = 0;
+			}
+			for (i = 0; i < 3 && ok8; i++) {
+				if (fp8_quant_tensor_bf16_ld(g_fp8_A,
+				    FP8_SCALE_CUR(as[i]), g16 + (size_t)i * D,
+				    N, D, 3 * D, 1) != 0
+				    || cublas_lt_gemm_fp8_ex(CUBLAS_OP_T,
+				    CUBLAS_OP_N, D, N, D, &one, wt_fp8[i], D,
+				    wt_sc[i], CUDA_R_8F_E4M3, g_fp8_A, D,
+				    FP8_SCALE_CUR(as[i]), CUDA_R_8F_E5M2,
+				    i ? &one : &zero, pdx, D) != 0) {
+					ok8 = 0;
 					break;
 				}
-				hwi = g_half_B;
+				fp8_act_scale_commit(FP8_SCALE_CUR(as[i]), 1);
 			}
-			rc = cublas_gemm_ex_bf16(CUBLAS_OP_T, CUBLAS_OP_N, D, N, D,
-			    &one, hwi, D, g16 + (size_t)i * D, 3 * D,
-			    i ? &one : &zero, pdx, D);
+			if (ok8) {
+				dgrad_done = 1;
+				g_fp8_dgrad_fail = 0;
+			} else
+				g_fp8_dgrad_fail++;
 		}
-	}
-	/* wgrad: dW_i += x_in^T G_i; one batch when dWq, dWk, dWv are consecutive (Adam flat). */
-	if (rc == 0) {
-		OpNest _n(OP_GEMM_WGRAD);
+#endif
+		if (!dgrad_done) {
+			for (i = 0; i < 3; i++)
+				hw[i] = half_wt_get(pw[i], (size_t)D * (size_t)D, 1);
+			if (hw[0] && hw[1] && hw[2])
+				wqkv = qkv_wt_get(hw[0], hw[1], hw[2], D);
+			/* dgrad: dx = G [Wq|Wk|Wv]^T, G and packed weights of stride 3 D. */
+			if (wqkv)
+				rc = cublas_gemm_ex_bf16(CUBLAS_OP_T, CUBLAS_OP_N,
+				    D, N, 3 * D, &one, wqkv, 3 * D, g16, 3 * D,
+				    &zero, pdx, D);
+			else {
+				for (i = 0; i < 3 && rc == 0; i++) {
+					const void *hwi = hw[i];
 
-		if (qkv_wbatch_on() && pdw[1] == pdw[0] + (size_t)D * D
-		    && pdw[2] == pdw[1] + (size_t)D * D)
-			rc = cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_N,
-			    CUBLAS_OP_T, D, D, N, &one, g16, CUDA_R_16BF, 3 * D,
-			    (long long)D, hx, CUDA_R_16BF, D, 0LL, &one, pdw[0],
-			    CUDA_R_32F, D, (long long)D * D, 3,
-			    CUBLAS_COMPUTE_32F_FAST_16BF,
-			    CUBLAS_GEMM_DEFAULT_TENSOR_OP)
-			    == CUBLAS_STATUS_SUCCESS ? 0 : -1;
-		else
-			for (i = 0; i < 3 && rc == 0; i++)
-				rc = cublas_gemm_ex_bf16(CUBLAS_OP_N, CUBLAS_OP_T,
-				    D, D, N, &one, g16 + (size_t)i * D, 3 * D, hx, D,
-				    &one, pdw[i], D);
+					if (!hwi) {
+						if (ensure_half_buf(&g_half_B,
+						    &g_half_B_cap, (size_t)D * D * 2) != 0
+						    || half_wt_convert(g_half_B, pw[i],
+						    D * D, 1) != 0) {
+							rc = -1;
+							break;
+						}
+						hwi = g_half_B;
+					}
+					rc = cublas_gemm_ex_bf16(CUBLAS_OP_T,
+					    CUBLAS_OP_N, D, N, D, &one, hwi, D,
+					    g16 + (size_t)i * D, 3 * D,
+					    i ? &one : &zero, pdx, D);
+				}
+			}
+		}
+#if CUDART_VERSION >= 12000
+		/* FP8 wgrad: dW_i += x_in^T G_i; transpose-quantize x_in once. */
+		if (rc == 0 && g_fp8_wgrad && (N & 15) == 0 && (D & 15) == 0) {
+			OpNest _n(OP_GEMM_WGRAD);
+			fp8_act_slot *asA = fp8_act_scale(pdw[0], 0);
+			fp8_act_slot *asB[3] = {
+				fp8_act_scale(pdw[0], 1),
+				fp8_act_scale(pdw[1], 1),
+				fp8_act_scale(pdw[2], 1)
+			};
+
+			if (asA && asB[0] && asB[1] && asB[2]
+			    && fp8_scales_ensure() == 0
+			    && ensure_fp8_buf(&g_fp8_A, &g_fp8_A_cap, nx) == 0
+			    && ensure_fp8_buf(&g_fp8_B, &g_fp8_B_cap, nx) == 0
+			    && fp8_quant_transpose_delayed(g_fp8_A,
+			    g_fp8_amax_buf, FP8_SCALE_CUR(asA), px, hx, N, D,
+			    D, 0) == 0) {
+				int ok8 = 1;
+
+				for (i = 0; i < 3 && ok8; i++) {
+					if (fp8_quant_transpose_delayed(g_fp8_B,
+					    g_fp8_amax_buf2, FP8_SCALE_CUR(asB[i]),
+					    NULL, g16 + (size_t)i * D, N, D,
+					    3 * D, 1) != 0
+					    || cublas_lt_gemm_fp8_ex(CUBLAS_OP_T,
+					    CUBLAS_OP_N, D, D, N, &one, g_fp8_B, N,
+					    FP8_SCALE_CUR(asB[i]), CUDA_R_8F_E5M2,
+					    g_fp8_A, N, FP8_SCALE_CUR(asA),
+					    CUDA_R_8F_E4M3, &one, pdw[i], D) != 0)
+						ok8 = 0;
+					else
+						fp8_act_scale_commit_buf(
+						    FP8_SCALE_CUR(asB[i]),
+						    g_fp8_amax_buf2, 1);
+				}
+				if (ok8) {
+					fp8_act_scale_commit_buf(
+					    FP8_SCALE_CUR(asA), g_fp8_amax_buf,
+					    0);
+					wgrad_done = 1;
+				}
+			}
+		}
+#endif
+		/* wgrad fallback (BF16): one batch when dWq, dWk, dWv are consecutive. */
+		if (rc == 0 && !wgrad_done) {
+			OpNest _n(OP_GEMM_WGRAD);
+
+			if (!hx && ensure_half_buf(&g_half_A, &g_half_A_cap, nx * 2) == 0
+			    && half_wt_convert(g_half_A, px, (int)nx, 1) == 0)
+				hx = g_half_A;
+			if (!hx)
+				rc = -1;
+			else if (qkv_wbatch_on() && pdw[1] == pdw[0] + (size_t)D * D
+			    && pdw[2] == pdw[1] + (size_t)D * D)
+				rc = cublasGemmStridedBatchedEx(g_cublas, CUBLAS_OP_N,
+				    CUBLAS_OP_T, D, D, N, &one, g16, CUDA_R_16BF, 3 * D,
+				    (long long)D, hx, CUDA_R_16BF, D, 0LL, &one, pdw[0],
+				    CUDA_R_32F, D, (long long)D * D, 3,
+				    CUBLAS_COMPUTE_32F_FAST_16BF,
+				    CUBLAS_GEMM_DEFAULT_TENSOR_OP)
+				    == CUBLAS_STATUS_SUCCESS ? 0 : -1;
+			else
+				for (i = 0; i < 3 && rc == 0; i++)
+					rc = cublas_gemm_ex_bf16(CUBLAS_OP_N,
+					    CUBLAS_OP_T, D, D, N, &one,
+					    g16 + (size_t)i * D, 3 * D, hx, D,
+					    &one, pdw[i], D);
+		}
 	}
 	pthread_mutex_unlock(&g_gemm_mu);
 	if (rc == 0 && (launch_done() != 0 || finish_out(dx, pdx, odx) != 0))
@@ -8274,7 +8514,7 @@ extern "C" int gpu_attn_qkv_fused(mat *q, mat *k, mat *v, const mat *x,
 		if (!hot) {
 			as = fp8_act_scale(dwq, 0);
 			if (as)
-				act_scale = FP8_SCALE_CUR(as);
+				act_scale = fp8_fwd_scale(as);
 		}
 		if (act_scale && fp8_scales_ensure() == 0
 		    && fp8_wt_get_ex(dwq, D, D, 1, 0, &wq8, &sq) == 0
@@ -10897,6 +11137,11 @@ extern "C" int gpu_graph_supported(void)
 	return gpu_available() && g_st != 0;
 }
 
+extern "C" const char *gpu_graph_last_error(void)
+{
+	return g_graph_last_err;
+}
+
 extern "C" unsigned gpu_param_epoch(void)
 {
 	return g_wt_epoch;
@@ -10912,6 +11157,7 @@ extern "C" int gpu_graph_begin(void)
 	if (cudaStreamSynchronize(g_st) != cudaSuccess)
 		return -1;
 	g_capture_bad = 0;
+	g_graph_last_err[0] = '\0';
 	g_graph_gen = g_dev_free_gen;
 	/* ThreadLocal: an illegal call from this thread fails the capture. */
 	if (cudaStreamBeginCapture(g_st, cudaStreamCaptureModeThreadLocal)
@@ -10941,6 +11187,12 @@ extern "C" int gpu_graph_end(void)
 	pthread_mutex_unlock(&g_pool_mu);
 	if (err != cudaSuccess || g_capture_bad || !g_graph
 	    || g_dev_free_gen != g_graph_gen) {
+		if (g_graph_last_err[0] == '\0')
+			snprintf(g_graph_last_err, sizeof(g_graph_last_err),
+			    "end capture: %s%s%s", cudaGetErrorString(err),
+			    g_capture_bad ? ", refused call" : "",
+			    g_dev_free_gen != g_graph_gen ? ", buffer freed"
+			    : "");
 		if (graph_debug_on())
 			fprintf(stderr, "[graph] capture dropped: %s%s%s\n",
 			    cudaGetErrorString(err),
@@ -10952,6 +11204,8 @@ extern "C" int gpu_graph_end(void)
 	}
 	err = cudaGraphInstantiate(&g_graph_exec, g_graph, NULL, NULL, 0);
 	if (err != cudaSuccess) {
+		snprintf(g_graph_last_err, sizeof(g_graph_last_err),
+		    "instantiate: %s", cudaGetErrorString(err));
 		if (graph_debug_on())
 			fprintf(stderr, "[graph] instantiate failed: %s\n",
 			    cudaGetErrorString(err));
@@ -10978,6 +11232,10 @@ extern "C" int gpu_graph_replay(void)
 	if (!gpu_graph_replayable()) {
 		static int said;
 
+		snprintf(g_graph_last_err, sizeof(g_graph_last_err),
+		    "not replayable:%s%s",
+		    g_dev_free_gen != g_graph_gen ? " freed" : "",
+		    g_pool_graph_out ? " temp lent out" : "");
 		if (graph_debug_on() && g_graph_ok && said++ < 20)
 			fprintf(stderr, "[graph] not replayed:%s%s\n",
 			    g_dev_free_gen != g_graph_gen ? " a buffer was freed" : "",
@@ -10985,7 +11243,10 @@ extern "C" int gpu_graph_replay(void)
 		return -1;
 	}
 	if (cudaGraphLaunch(g_graph_exec, g_st) != cudaSuccess) {
-		(void)cudaGetLastError();
+		cudaError_t lerr = cudaGetLastError();
+
+		snprintf(g_graph_last_err, sizeof(g_graph_last_err),
+		    "launch: %s", cudaGetErrorString(lerr));
 		return -1;
 	}
 	return launch_done();

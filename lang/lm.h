@@ -84,6 +84,7 @@ void	lm_grads_ensure_host(lm *model);
 */
 void	lm_weights_ensure_host(lm *model);
 void	lm_wgrads_zero_device(lm *model);
+void	lm_wgrads_free_device(lm *model);
 int	lm_forward(mat *hidden, const lm *model, const int *ids, int n);
 int	lm_forward_cache(lm *model, const int *ids, int n, lm_cache *c);
 int	lm_logits_at(vec *logits, const lm *model, const mat *hidden, int t);

@@ -48,6 +48,9 @@ typedef struct	transformer_cache {
 /* S11/R9: drop device activations after each block; recompute in backward. */
 void		block_set_act_checkpoint(int on);
 int		block_act_checkpoint_enabled(void);
+/* Checkpoint first N blocks (0 = off, <0 = all blocks); rest stay in VRAM. */
+void		block_set_act_checkpoint_blocks(int n);
+int		block_act_checkpoint_blocks(void);
 tblock		*tblock_create(void);
 void		tblock_free(tblock **b);
 void		tblock_zero_grad(tblock *b);

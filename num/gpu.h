@@ -33,6 +33,8 @@ void	gpu_set_fp8_dgrad(int on);
 void	gpu_set_fp8_wgrad(int on);
 /* Temporarily pause/resume FP8 without resetting delayed activation scales. */
 int	gpu_fp8_pause(int pause);
+/* 1 while an --act-checkpoint recompute reruns a forward: reuse its FP8 scales, commit none. */
+void	gpu_fp8_set_recompute(int on);
 int	gpu_fp8(void);
 /*
 ** Block until all queued device work finishes. In GPU_SYNC_BATCH mode the
@@ -351,6 +353,7 @@ void	gpu_graph_destroy(void);
 void	gpu_graph_set_mode(int on);
 void	gpu_graph_pool_release(void);
 int	gpu_graph_supported(void);
+const char	*gpu_graph_last_error(void);
 unsigned	gpu_param_epoch(void);
 int	gpu_ids_stage(const int *ids, const int *alias, int n);
 void	gpu_ids_unstage(void);

@@ -85,6 +85,7 @@ void	lm_train_set_shuffle_seed(unsigned int seed);
 void	lm_train_epoch_order(int *order, int nw, int epoch_num);
 /* R9/S11: block activation checkpointing (recompute in bwd). */
 void	lm_train_set_act_checkpoint(int on);
+void	lm_train_set_act_checkpoint_blocks(int n);
 /* E8: emit/pad short EOF windows and mask pad positions in CE (+ fused attn). */
 void	lm_train_set_varlen(int on);
 /* S4/R12: capture/replay packed fwd+bwd when shapes are steady (0 = off). */

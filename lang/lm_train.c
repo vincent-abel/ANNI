@@ -687,6 +687,12 @@ void lm_train_set_act_checkpoint(int on)
 	block_set_act_checkpoint(g_act_checkpoint);
 }
 
+void lm_train_set_act_checkpoint_blocks(int n)
+{
+	g_act_checkpoint = n != 0 ? 1 : 0;
+	block_set_act_checkpoint_blocks(n);
+}
+
 void lm_train_set_flash_attn(int on)
 {
 	attn_set_flash(on);

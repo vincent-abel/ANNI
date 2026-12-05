@@ -4,14 +4,8 @@
 #ifndef LM_ADAM_H__
 #define LM_ADAM_H__
 
+#include <stdio.h>
 #include "lm.h"
-
-typedef struct	lm_adam_slot {
-	ann_real	*param;
-	ann_real	*grad;
-	ann_real	m;
-	ann_real	v;
-} lm_adam_slot;
 
 /*
 ** One contiguous run of the flat param/grad vectors: a weight mat (+ its dW)
@@ -39,7 +33,8 @@ typedef struct	lm_adam_seg {
 } lm_adam_seg;
 
 typedef struct	lm_adam {
-	lm_adam_slot	*slots;
+	ann_real	*m;	/* host moments in checkpoint order (NULL while GPU-resident) */
+	ann_real	*v;
 	lm_adam_seg	*segs;
 	int	n_segs;
 	int	n;
@@ -48,8 +43,6 @@ typedef struct	lm_adam {
 	double	beta2;
 	double	eps;
 	/* Persistent GPU state (lazy; NULL on CPU builds). */
-	ann_real	*h_m;	/* host staging for m/v checkpoint sync only */
-	ann_real	*h_v;
 	ann_real	*d_param;	/* A1: source of truth between steps */
 	void		*d_param_bf16;	/* Adam-fused BF16 twins (GEMM path) */
 	ann_real	*d_grad;
@@ -124,10 +117,13 @@ void	lm_adam_invalidate(lm_adam *opt);
 /* Allocate and alias the optimizer's device flats before the next step. */
 int	lm_adam_to_device(lm_adam *opt);
 /*
-** Pull device-resident m/v into slots and make host weights current
-** (call before checkpoint save).
+** Pull device-resident m/v into host opt->m/opt->v and make host weights
+** current.
 */
-void	lm_adam_sync_host(lm_adam *opt);
+int	lm_adam_sync_host(lm_adam *opt);
+/* Stream interleaved (m, v) checkpoint section without full host mirrors. */
+int	lm_adam_write_mv(const lm_adam *opt, FILE *fp);
+int	lm_adam_read_mv(lm_adam *opt, FILE *fp);
 /* S13: when on, pull m/v to host and free device m/v after each step. */
 void	lm_adam_set_offload(int on);
 

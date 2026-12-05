@@ -351,6 +351,13 @@ static void r1b_mg_pass(int prec, int graphs, int act_ckpt, int sample_mid,
 	lm_weights_to_device(m);
 	lm_set_z_loss(1e-4);
 	lm_graph_enable(graphs);
+	if (act_ckpt) {
+		/* Mirror run1b startup: prime flats + eval probe + pool release before step 1. */
+		assert(lm_adam_to_device(opt) == 0);
+		r1b_mg_fill_ids(ids, R1B_MG_B * R1B_MG_T, R1B_MG_V, 42u);
+		assert(lm_forward_cache_packed(m, ids, R1B_MG_B, R1B_MG_T, c) == 0);
+		gpu_graph_pool_release();
+	}
 	for (s = 0; s < R1B_MG_STEPS; s++) {
 		lm_adam_zero_grad(m);
 		vec_zero(m->db_head);
@@ -484,6 +491,378 @@ static void r1b_mg_check_sample_neutral(const char *tag, int prec,
 	assert(gw <= grad_tol);
 }
 
+/*
+** Selective activation checkpointing (--act-checkpoint-blocks N):
+** 1. graphed vs eager at N = 2 of 4 blocks (BF16 and FP8),
+** 2. partial checkpoint (N = 2) vs uncheckpointed (N = 0) equivalence.
+** Also exercises atomic-free BF16 z-loss db_head and FP8 QKV backward.
+*/
+static void r1b_sel_pass(int prec, int graphs, int ckpt_blocks, r1b_mg_run *out)
+{
+	static int ids[R1B_MG_B * R1B_MG_T];
+	lm *m;
+	lm_adam *opt;
+	lm_cache *c;
+	mat *dh;
+	float *src[R1B_MG_NV];
+	int s;
+	int a;
+	int i;
+	int prev_cb = block_act_checkpoint_blocks();
+
+	srand(777);
+	block_set_act_checkpoint_blocks(ckpt_blocks);
+	m = lm_create_vocab(R1B_MG_V);
+	assert(m && m->ln_f);
+	opt = lm_adam_create(m);
+	assert(opt);
+	lm_adam_set_muon(opt, 1);
+	lm_adam_set_bf16_master(opt, 1);
+	c = lm_cache_create_packed(R1B_MG_B, R1B_MG_T);
+	dh = mat_create(R1B_MG_B * R1B_MG_T, LM_D_MODEL);
+	assert(c && dh);
+	gpu_set_compute_prec(prec == PREC_FP8 ? GPU_PREC_BF16 : prec);
+	gpu_set_fp8(prec == PREC_FP8 ? 1 : 0);
+	gpu_set_sync_mode(GPU_SYNC_BATCH);
+	lm_weights_to_device(m);
+	lm_set_z_loss(1e-4);
+	lm_graph_enable(graphs);
+	/*
+	** As run1b: the optimizer flats exist before step 0, so dWq / dWk /
+	** dWv are consecutive from the first backward and the merged QKV wgrad
+	** takes its batched GEMM in every pass. Separate allocations would make
+	** that choice depend on where the allocator put them (another rounding
+	** order, which Muon amplifies), so the passes would not be comparable.
+	** Then the rest of the run1b startup, as r1b_mg_pass: the start-NLL
+	** probe forward and the graph pool release before step 1.
+	*/
+	assert(lm_adam_to_device(opt) == 0);
+	r1b_mg_fill_ids(ids, R1B_MG_B * R1B_MG_T, R1B_MG_V, 42u);
+	assert(lm_forward_cache_packed(m, ids, R1B_MG_B, R1B_MG_T, c) == 0);
+	gpu_graph_pool_release();
+	for (s = 0; s < R1B_MG_STEPS; s++) {
+		lm_adam_zero_grad(m);
+		vec_zero(m->db_head);
+		for (a = 0; a < R1B_MG_MB; a++) {
+			int idx = s * R1B_MG_MB + a;
+
+			out->ce[idx] = -1.0;
+			r1b_mg_fill_ids(ids, R1B_MG_B * R1B_MG_T, R1B_MG_V,
+			    8100u + 100u * (unsigned)s + 7u * (unsigned)a);
+			assert(lm_graph_step(m, c, dh, ids, R1B_MG_B, R1B_MG_T,
+			    &out->ce[idx]) == 0);
+			out->z[idx] = lm_z_loss_last();
+			assert(out->ce[idx] > 0.0 && isfinite(out->ce[idx]));
+			assert(out->z[idx] > 0.0 && isfinite(out->z[idx]));
+		}
+		gpu_device_sync();
+		if (s + 1 < R1B_MG_STEPS)
+			lm_adam_step_scaled(opt, 1e-3,
+			    1.0 / (double)(R1B_MG_MB * R1B_MG_B
+			    * (R1B_MG_T - 1)));
+	}
+	assert(mat_pull_host(m->dw_head) == 0);
+	assert(mat_pull_host(m->tr->blocks[0].attn->dwq) == 0);
+	src[0] = m->dw_head->data;
+	out->n[0] = m->dw_head->rows * m->dw_head->cols;
+	src[1] = m->db_head->data;
+	out->n[1] = m->db_head->n;
+	src[2] = m->ln_f->dgamma->data;
+	out->n[2] = LM_D_MODEL;
+	src[3] = m->tr->blocks[m->tr->n_blocks - 1].ffn->db2->data;
+	out->n[3] = LM_D_MODEL;
+	src[4] = m->tr->blocks[0].attn->dwq->data;
+	out->n[4] = m->tr->blocks[0].attn->dwq->rows
+	    * m->tr->blocks[0].attn->dwq->cols;
+	for (i = 0; i < R1B_MG_NV; i++) {
+		out->g[i] = malloc((size_t)out->n[i] * sizeof(float));
+		assert(out->g[i]);
+		memcpy(out->g[i], src[i], (size_t)out->n[i] * sizeof(float));
+	}
+	if (graphs) {
+		long reps = lm_graph_replays();
+
+		printf("  r1b selective ckpt (%s, ckpt %d): graph replays %ld\n",
+		    prec == PREC_FP8 ? "fp8" : "bf16", ckpt_blocks, reps);
+		assert(reps == R1B_MG_STEPS * (R1B_MG_MB - 1));
+	}
+	lm_graph_enable(0);
+	lm_set_z_loss(0.0);
+	gpu_set_fp8(0);
+	gpu_set_sync_mode(GPU_SYNC_EAGER);
+	block_set_act_checkpoint_blocks(prev_cb);
+	mat_free(&dh);
+	lm_cache_free(&c);
+	lm_adam_free(&opt);
+	lm_free(&m);
+}
+
+static void r1b_sel_compare(const char *tag, const r1b_mg_run *a, r1b_mg_run *b,
+	double loss_tol, double grad_tol)
+{
+	double lw = 0.0;
+	double gw = 0.0;
+	int i;
+
+	for (i = 0; i < R1B_MG_STEPS * R1B_MG_MB; i++) {
+		if (fabs(a->ce[i] - b->ce[i]) > lw)
+			lw = fabs(a->ce[i] - b->ce[i]);
+		if (fabs(a->z[i] - b->z[i]) > lw)
+			lw = fabs(a->z[i] - b->z[i]);
+	}
+	for (i = 0; i < R1B_MG_NV; i++) {
+		double d = max_rel_diff(a->g[i], b->g[i], a->n[i]);
+
+		if (d > gw)
+			gw = d;
+		free(b->g[i]);
+	}
+	printf("  r1b selective ckpt %s: worst loss gap %.2e, grad rel err %.2e\n",
+	    tag, lw, gw);
+	assert(lw <= loss_tol);
+	assert(gw <= grad_tol);
+}
+
+static void r1b_gpu_selective_ckpt(void)
+{
+	r1b_mg_run ref;
+	r1b_mg_run cand;
+	int i;
+
+	/* BF16: partial ckpt (2/4) vs no ckpt, and graphed vs eager. */
+	r1b_sel_pass(GPU_PREC_BF16, 0, 0, &ref);
+	r1b_sel_pass(GPU_PREC_BF16, 0, -1, &cand);
+	r1b_sel_compare("bf16 ckpt all vs nocpkt", &ref, &cand, 2e-5, 1e-5);
+	r1b_sel_pass(GPU_PREC_BF16, 0, 2, &cand);
+	r1b_sel_compare("bf16 ckpt2 vs nocpkt", &ref, &cand, 2e-5, 1e-5);
+	r1b_sel_pass(GPU_PREC_BF16, 1, 2, &cand);
+	r1b_sel_compare("bf16 ckpt2 graphs vs nocpkt", &ref, &cand, 2e-5, 1e-5);
+	for (i = 0; i < R1B_MG_NV; i++)
+		free(ref.g[i]);
+	/* FP8: partial ckpt (2/4) vs no ckpt, and graphed vs eager. */
+	r1b_sel_pass(PREC_FP8, 0, 0, &ref);
+	/* The recompute reuses its forward's FP8 scales (gpu_fp8_set_recompute). */
+	r1b_sel_pass(PREC_FP8, 0, -1, &cand);
+	r1b_sel_compare("fp8 ckpt all vs nocpkt", &ref, &cand, 2e-4, 1e-4);
+	r1b_sel_pass(PREC_FP8, 0, 2, &cand);
+	r1b_sel_compare("fp8 ckpt2 vs nocpkt", &ref, &cand, 2e-4, 1e-4);
+	r1b_sel_pass(PREC_FP8, 1, 2, &cand);
+	r1b_sel_compare("fp8 ckpt2 graphs vs nocpkt", &ref, &cand, 2e-4, 1e-4);
+	for (i = 0; i < R1B_MG_NV; i++)
+		free(ref.g[i]);
+}
+
+/*
+** Checkpoint save/resume with the full run1b flag set: modern arch, tied BPE
+** vocab, bf16-master, fp8, act-checkpoint, muon, z-loss, flash-attn.
+** Compares uninterrupted training for N+M steps against save after N steps
+** (with host weight copies released via mat_release_host), full tear-down,
+** reload into a fresh model/optimizer, and M more steps. Also asserts the
+** saved checkpoint carries the current device weights (not initial/stale
+** bytes) and leaves host weight copies released after streaming save.
+*/
+static bpe *r1b_ckpt_make_bpe(void)
+{
+	int left[12];
+	int right[12];
+	int i;
+
+	/* 12 merges on top of BPE_BASE (260) -> vocab 272 (multiple of 16 for FP8). */
+	for (i = 0; i < 12; i++) {
+		left[i] = VOCAB_SPECIALS + i;
+		right[i] = VOCAB_SPECIALS + i + 1;
+	}
+	return bpe_create(left, right, 12);
+}
+
+static void r1b_ckpt_run(int prec, int split_step, const char *ckpt_path,
+	r1b_mg_run *out)
+{
+	static int ids[R1B_MG_B * R1B_MG_T];
+	lm *m;
+	lm_adam *opt;
+	lm_cache *c;
+	mat *dh;
+	bpe *tok;
+	float *src[R1B_MG_NV];
+	ann_real *init_head = NULL;
+	size_t head_bytes;
+	int s;
+	int a;
+	int i;
+	int V;
+	int prev_ckpt = block_act_checkpoint_enabled();
+
+	srand(777);
+	block_set_act_checkpoint(1);
+	tok = r1b_ckpt_make_bpe();
+	assert(tok);
+	m = lm_create_bpe_tied(tok);
+	assert(m && m->ln_f && m->embed->tied);
+	V = m->vocab_size;
+	head_bytes = (size_t)m->w_head->rows * (size_t)m->w_head->cols
+	    * sizeof(ann_real);
+	init_head = malloc(head_bytes);
+	assert(init_head && m->w_head->data);
+	memcpy(init_head, m->w_head->data, head_bytes);
+	opt = lm_adam_create(m);
+	assert(opt);
+	opt->beta2 = 0.95;
+	opt->weight_decay = 0.1;
+	opt->grad_clip = 1.0;
+	lm_adam_set_muon(opt, 1);
+	lm_adam_set_bf16_master(opt, 1);
+	c = lm_cache_create_packed(R1B_MG_B, R1B_MG_T);
+	dh = mat_create(R1B_MG_B * R1B_MG_T, LM_D_MODEL);
+	assert(c && dh);
+	gpu_set_compute_prec(prec == PREC_FP8 ? GPU_PREC_BF16 : prec);
+	gpu_set_fp8(prec == PREC_FP8 ? 1 : 0);
+	gpu_set_sync_mode(GPU_SYNC_BATCH);
+	assert(lm_adam_to_device(opt) == 0);
+	lm_set_z_loss(1e-4);
+	lm_graph_enable(0);
+	for (s = 0; s < R1B_MG_STEPS; s++) {
+		if (split_step > 0 && s == split_step) {
+			int ep = -1;
+			int st = -1;
+			mat *wq0 = m->tr->blocks[0].attn->wq;
+			size_t wq_bytes = (size_t)wq0->rows * (size_t)wq0->cols
+			    * sizeof(ann_real);
+			ann_real *snap_head = malloc(head_bytes);
+			ann_real *snap_wq = malloc(wq_bytes);
+
+			assert(snap_head && snap_wq);
+			/* Ensure host copies are released before saving. */
+			mat_release_host(m->w_head);
+			mat_release_host(wq0);
+			assert(m->w_head->data == NULL
+			    && m->w_head->on_device == MAT_DEV_ALIASED);
+			assert(wq0->data == NULL
+			    && wq0->on_device == MAT_DEV_ALIASED);
+			assert(lm_save_checkpoint(m, opt, 0, s, ckpt_path) == 0);
+			/* Streaming save must leave host copies released. */
+			assert(m->w_head->data == NULL && wq0->data == NULL);
+			/* Snapshot current device weights to verify the file. */
+			assert(mat_pull_host(m->w_head) == 0 && m->w_head->data);
+			assert(mat_pull_host(wq0) == 0 && wq0->data);
+			memcpy(snap_head, m->w_head->data, head_bytes);
+			memcpy(snap_wq, wq0->data, wq_bytes);
+			lm_adam_free(&opt);
+			lm_free(&m);
+			gpu_graph_pool_release();
+			m = lm_load_checkpoint(ckpt_path, &opt, &ep, &st);
+			assert(m && opt && ep == 0 && st == s && opt->t == s);
+			assert(m->embed->tied && m->w_head->data);
+			assert(memcmp(m->w_head->data, snap_head, head_bytes)
+			    == 0);
+			assert(memcmp(m->w_head->data, init_head, head_bytes)
+			    != 0);
+			assert(memcmp(m->tr->blocks[0].attn->wq->data, snap_wq,
+			    wq_bytes) == 0);
+			free(snap_head);
+			free(snap_wq);
+			opt->beta2 = 0.95;
+			opt->weight_decay = 0.1;
+			opt->grad_clip = 1.0;
+			lm_adam_set_muon(opt, 1);
+			lm_adam_set_bf16_master(opt, 1);
+			assert(lm_adam_to_device(opt) == 0);
+		} else if (split_step == 0 && prec == PREC_FP8
+		    && s == R1B_MG_STEPS / 2) {
+			/*
+			** FP8 delayed scales are transient per-process state
+			** (1-microbatch lag, not serialized): reset at the
+			** split step so the reference matches cold resume.
+			*/
+			gpu_set_fp8(0);
+			gpu_set_fp8(1);
+		}
+		lm_adam_zero_grad(m);
+		vec_zero(m->db_head);
+		for (a = 0; a < R1B_MG_MB; a++) {
+			int idx = s * R1B_MG_MB + a;
+
+			out->ce[idx] = -1.0;
+			r1b_mg_fill_ids(ids, R1B_MG_B * R1B_MG_T, V,
+			    8100u + 100u * (unsigned)s + 7u * (unsigned)a);
+			assert(lm_graph_step(m, c, dh, ids, R1B_MG_B, R1B_MG_T,
+			    &out->ce[idx]) == 0);
+			out->z[idx] = lm_z_loss_last();
+			assert(out->ce[idx] > 0.0 && isfinite(out->ce[idx]));
+			assert(out->z[idx] > 0.0 && isfinite(out->z[idx]));
+		}
+		gpu_device_sync();
+		if (s + 1 < R1B_MG_STEPS)
+			lm_adam_step_scaled(opt, 1e-3,
+			    1.0 / (double)(R1B_MG_MB * R1B_MG_B
+			    * (R1B_MG_T - 1)));
+	}
+	assert(mat_pull_host(m->dw_head) == 0);
+	assert(mat_pull_host(m->tr->blocks[0].attn->dwq) == 0);
+	src[0] = m->dw_head->data;
+	out->n[0] = m->dw_head->rows * m->dw_head->cols;
+	src[1] = m->db_head->data;
+	out->n[1] = m->db_head->n;
+	src[2] = m->ln_f->dgamma->data;
+	out->n[2] = LM_D_MODEL;
+	src[3] = m->tr->blocks[m->tr->n_blocks - 1].ffn->db2->data;
+	out->n[3] = LM_D_MODEL;
+	src[4] = m->tr->blocks[0].attn->dwq->data;
+	out->n[4] = m->tr->blocks[0].attn->dwq->rows
+	    * m->tr->blocks[0].attn->dwq->cols;
+	for (i = 0; i < R1B_MG_NV; i++) {
+		out->g[i] = malloc((size_t)out->n[i] * sizeof(float));
+		assert(out->g[i]);
+		memcpy(out->g[i], src[i], (size_t)out->n[i] * sizeof(float));
+	}
+	free(init_head);
+	lm_set_z_loss(0.0);
+	gpu_set_fp8(0);
+	gpu_set_sync_mode(GPU_SYNC_EAGER);
+	block_set_act_checkpoint(prev_ckpt);
+	lm_cache_free(&c);
+	mat_free(&dh);
+	lm_adam_free(&opt);
+	lm_free(&m);
+	gpu_graph_pool_release();
+}
+
+static void r1b_ckpt_resume_check(const char *tag, int prec, double loss_tol,
+	double grad_tol)
+{
+	const char *path = "/tmp/ann_r1b_ckpt_resume_test.bin";
+	r1b_mg_run full;
+	r1b_mg_run resumed;
+	double lw = 0.0;
+	double gw = 0.0;
+	int i;
+
+	r1b_ckpt_run(prec, 0, path, &full);
+	r1b_ckpt_run(prec, R1B_MG_STEPS / 2, path, &resumed);
+	unlink(path);
+	for (i = 0; i < R1B_MG_STEPS * R1B_MG_MB; i++) {
+		double d = fabs(full.ce[i] - resumed.ce[i]);
+		double dz = fabs(full.z[i] - resumed.z[i]);
+
+		if (d > lw)
+			lw = d;
+		if (dz > lw)
+			lw = dz;
+	}
+	for (i = 0; i < R1B_MG_NV; i++) {
+		double r = max_rel_diff(full.g[i], resumed.g[i], full.n[i]);
+
+		if (r > gw)
+			gw = r;
+		free(full.g[i]);
+		free(resumed.g[i]);
+	}
+	printf("  r1b ckpt-resume %s: worst loss gap %.2e, grad rel err %.2e\n",
+	    tag, lw, gw);
+	assert(lw <= loss_tol);
+	assert(gw <= grad_tol);
+}
+
 static void r1b_gpu_modern_graphs(void)
 {
 	lm_shape prev_shape = lm_shape_cur;
@@ -502,10 +881,13 @@ static void r1b_gpu_modern_graphs(void)
 	r1b_mg_check("fp8+ckpt", PREC_FP8, 1, 2e-4, 1e-4);
 	r1b_mg_check_sample_neutral("bf16+ckpt", GPU_PREC_BF16, 2e-5, 1e-5);
 	r1b_mg_check_sample_neutral("fp8+ckpt", PREC_FP8, 2e-4, 1e-4);
+	r1b_ckpt_resume_check("bf16+ckpt+tied", GPU_PREC_BF16, 2e-5, 1e-5);
+	r1b_ckpt_resume_check("fp8+ckpt+tied", PREC_FP8, 2e-4, 1e-4);
 	/* 1B-like d_ff / d_model > 2 ratio with --act-checkpoint + --fp8. */
 	lm_shape_cur.d_ff = 768;
 	lm_shape_cur.n_blocks = 4;
 	r1b_mg_check("fp8+ckpt+wide", PREC_FP8, 1, 2e-4, 1e-4);
+	r1b_gpu_selective_ckpt();
 	r1b_gpu_arch(0, 0);
 	lm_shape_cur = prev_shape;
 	attn_set_flash(prev_flash);
@@ -564,3 +946,4 @@ static void test_r1b_lm_gpu(void)
 	r1b_gpu_zloss_large_v();
 	r1b_gpu_modern_graphs();
 }
+

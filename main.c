@@ -395,6 +395,13 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 			lm_train_set_flash_attn(1);
 		if (arg_flag(argc, argv, NULL, "--act-checkpoint"))
 			lm_train_set_act_checkpoint(1);
+		{
+			const char *cb = arg_value(argc, argv,
+			    "--act-checkpoint-blocks", NULL);
+
+			if (cb)
+				lm_train_set_act_checkpoint_blocks(atoi(cb));
+		}
 		if (arg_flag(argc, argv, NULL, "--adam-offload"))
 			lm_train_set_adam_offload(1);
 	}
@@ -611,9 +618,9 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 			if (!sg->block_mat)
 				continue;
 			for (e = 0; e < sg->n; e++) {
-				if (opt->slots[sg->off + e].m != 0)
+				if (opt->m && opt->m[sg->off + e] != 0)
 					mz = 0;
-				if (opt->slots[sg->off + e].v != 0)
+				if (opt->v && opt->v[sg->off + e] != 0)
 					vz = 0;
 			}
 			if (!mz && vz) {
