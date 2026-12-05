@@ -103,26 +103,28 @@ def param_count() -> int:
     return nb * block + d * v + v + (2 * d if RUN["final_norm"] else 0)
 
 
-# Rough estimates for the 1B run, in tokens so they follow the real speed,
-# extrapolated from the held-out curve of its 162M validation run (10x the
-# body, a 13x longer warmup, the WSD decay over the last 15%). Each row:
+# Estimates for the 1B run, in tokens so they follow the real speed, refit
+# on its own held-out evals at 200M-400M tokens: L = 2.79 + 0.50 * (t/1G)^-0.5.
+# Fits from 0.4 to 0.8 for the exponent match those evals as well; they agree
+# to 0.05 up to 1G tokens and spread by about 0.15 at 10G. The final row adds
+# about 0.10 for the WSD decay over the last 15%. Each row:
 # [name, description, tokens, expected held-out NLL, expected training NLL];
-# the training mix sits about 0.65 below the held-out one.
+# the training mix sits about 0.55 below the held-out one (measured).
 MILESTONES = [
     ["Recognizable words", "Mostly noise and loops, with real words and bits of code",
-     200_000_000, 4.30, 3.65],
+     200_000_000, 3.90, 3.35],
     ["Readable text", "Grammatical sentences and short code; continues a prompt, does not answer",
-     500_000_000, 3.65, 3.00],
+     500_000_000, 3.49, 2.94],
     ["First chat try", "Multi-sentence continuations; clumsy conversation after a short chat fine-tune on a copy",
-     1_000_000_000, 3.40, 2.75],
+     1_000_000_000, 3.28, 2.73],
     ["Simple answers", "Stays on topic for a paragraph; short answers after chat fine-tune, facts often wrong",
-     2_500_000_000, 3.20, 2.55],
+     2_500_000_000, 3.10, 2.55],
     ["Steady conversation", "Coherent across most of the window; holds multi-turn chat, still invents facts",
-     5_000_000_000, 3.10, 2.45],
+     5_000_000_000, 3.01, 2.46],
     ["Useful answers", "Clean prose and small working functions; common facts and easy code right after fine-tune",
-     10_000_000_000, 3.00, 2.35],
+     10_000_000_000, 2.95, 2.40],
     ["Final model", "Full 15.6B run after the 15% WSD decay; ready for the final chat fine-tune",
-     None, 2.85, 2.20],
+     None, 2.80, 2.25],
 ]
 SAMPLES_LIVE = 3	# the last reports of the trainer's samples shown live
 SAMPLE_EVERY = 3600	# the history keeps the first report of each hour
