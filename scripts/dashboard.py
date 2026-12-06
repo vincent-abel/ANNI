@@ -103,28 +103,29 @@ def param_count() -> int:
     return nb * block + d * v + v + (2 * d if RUN["final_norm"] else 0)
 
 
-# Estimates for the 1B run, in tokens so they follow the real speed, refit
-# on its own held-out evals at 200M-400M tokens: L = 2.79 + 0.50 * (t/1G)^-0.5.
-# Fits from 0.4 to 0.8 for the exponent match those evals as well; they agree
-# to 0.05 up to 1G tokens and spread by about 0.15 at 10G. The final row adds
-# about 0.10 for the WSD decay over the last 15%. Each row:
+# Estimates for the 1B run, in tokens so they follow the real speed. Rows
+# already reached hold the measured values. The others come from a fit of its
+# held-out evals from 0.2G to 1.1G tokens: L = 2.99 + 0.33 * (t/1G)^-0.63,
+# within 0.004 of every eval. A constant learning rate flattens the curve, so
+# the far rows are more likely too high than too low. The final row takes off
+# about 0.15 for the WSD decay over the last 15%. Each row:
 # [name, description, tokens, expected held-out NLL, expected training NLL];
-# the training mix sits about 0.55 below the held-out one (measured).
+# the training mix sits about 0.50 below the held-out one (measured at 1G).
 MILESTONES = [
     ["Recognizable words", "Mostly noise and loops, with real words and bits of code",
-     200_000_000, 3.90, 3.35],
+     200_000_000, 3.90, 3.36],
     ["Readable text", "Grammatical sentences and short code; continues a prompt, does not answer",
-     500_000_000, 3.49, 2.94],
+     500_000_000, 3.50, 3.01],
     ["First chat try", "Multi-sentence continuations; clumsy conversation after a short chat fine-tune on a copy",
-     1_000_000_000, 3.28, 2.73],
+     1_000_000_000, 3.32, 2.81],
     ["Simple answers", "Stays on topic for a paragraph; short answers after chat fine-tune, facts often wrong",
-     2_500_000_000, 3.10, 2.55],
+     2_500_000_000, 3.18, 2.68],
     ["Steady conversation", "Coherent across most of the window; holds multi-turn chat, still invents facts",
-     5_000_000_000, 3.01, 2.46],
+     5_000_000_000, 3.11, 2.61],
     ["Useful answers", "Clean prose and small working functions; common facts and easy code right after fine-tune",
-     10_000_000_000, 2.95, 2.40],
+     10_000_000_000, 3.07, 2.57],
     ["Final model", "Full 15.6B run after the 15% WSD decay; ready for the final chat fine-tune",
-     None, 2.80, 2.25],
+     None, 2.90, 2.40],
 ]
 SAMPLES_LIVE = 3	# the last reports of the trainer's samples shown live
 SAMPLE_EVERY = 3600	# the history keeps the first report of each hour
