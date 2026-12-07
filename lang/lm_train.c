@@ -129,6 +129,7 @@ static double g_diverge_delta;
 static int g_ckpt_minutes;
 static int g_resume_pos;
 static unsigned int g_shuffle_seed = 1;
+static const text_dataset *g_decay_ds;	/* WSD decay windows, or NULL */
 static int g_act_checkpoint;
 static int g_varlen;
 static int g_cuda_graphs;
@@ -646,6 +647,11 @@ void lm_train_set_ckpt_minutes(int minutes)
 void lm_train_set_resume_pos(int window_pos)
 {
 	g_resume_pos = window_pos > 0 ? window_pos : 0;
+}
+
+void lm_train_set_decay_data(const text_dataset *ds)
+{
+	g_decay_ds = ds;
 }
 
 void lm_train_set_shuffle_seed(unsigned int seed)
@@ -1950,6 +1956,56 @@ int lm_train_write_manifest(const char *ckpt_path, const lm_run_manifest *m)
 	return 0;
 }
 
+/*
+** The decay windows' order, built once per process (one fixed shuffle,
+** independent of the epoch), and the main-dataset window index where the WSD
+** decay starts. Returns 0 with *order NULL when no decay data is set.
+*/
+static int decay_setup(const text_dataset *ds, const int **order, int *dnw,
+	long *start)
+{
+	static int *s_order;
+	static int s_nw;
+	static unsigned int s_seed;
+	double tok;
+
+	*order = NULL;
+	*dnw = 0;
+	*start = 0;
+	if (!g_decay_ds)
+		return 0;
+	if (!lm_train_sched_wsd() || g_token_budget <= 0 || g_decay_frac <= 0.0
+	    || g_decay_ds->window != ds->window
+	    || g_decay_ds->masked != ds->masked) {
+		fprintf(stderr, "lm train: decay data needs WSD with a token "
+		    "budget and the window and masking of --data\n");
+		return -1;
+	}
+	*dnw = text_dataset_n_windows(g_decay_ds);
+	if (*dnw <= 0) {
+		fprintf(stderr, "lm train: decay data has no windows\n");
+		return -1;
+	}
+	if (!s_order || s_nw != *dnw || s_seed != g_shuffle_seed) {
+		free(s_order);
+		s_order = malloc((size_t)*dnw * sizeof(int));
+		if (!s_order) {
+			s_nw = 0;
+			return -1;
+		}
+		s_nw = *dnw;
+		s_seed = g_shuffle_seed;
+		/* Not an epoch number the main data uses. */
+		lm_train_epoch_order(s_order, s_nw, 1 << 20);
+	}
+	*order = s_order;
+	/* First window whose tokens are at or past the decay start, as in
+	** lm_train_tokens_lr. */
+	tok = (double)g_token_budget * (1.0 - g_decay_frac);
+	*start = (long)ceil(tok / (double)ds->window);
+	return 0;
+}
+
 double lm_train_corpus(lm *model, text_dataset *ds, lm_adam *opt,
 	int epochs, int batch_size, double lr, int debug,
 	const char *ckpt_path, int epoch_base,
@@ -1981,6 +2037,10 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 	int k;
 	int bb;
 	int win_tot;
+	const int *dorder;	/* decay windows' order, or NULL */
+	int dnw;
+	long dstart;	/* first main window of the decay */
+	int dsaid = 0;
 	int ok;
 	pack_ctx pk;
 	double last;
@@ -2021,6 +2081,11 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 	}
 	for (j = 0; j < nw; j++)
 		order[j] = j;
+	if (decay_setup(ds, &dorder, &dnw, &dstart) != 0) {
+		free(order);
+		pack_ctx_free(&pk);
+		return -1.0;
+	}
 	/* WSD warmup is in steps of this many tokens (pack_ctx_init set B). */
 	lm_train_set_step_tokens((long)batch_size * (long)g_grad_accum
 	    * (long)ds->window);
@@ -2200,8 +2265,24 @@ double lm_train_corpus_val(lm *model, text_dataset *ds, lm_adam *opt,
 						    ? nw - idx : batch_size;
 						ts = wall_sec();
 						for (j = 0; j < bb; j++) {
-							if (text_dataset_window_mask(ds,
-							    order[idx + j],
+							const text_dataset *src = ds;
+							int wi = order[idx + j];
+							long g = (long)(epoch_base + ep)
+							    * nw + idx + j;
+
+							if (dorder && g >= dstart) {
+								src = g_decay_ds;
+								wi = dorder[(g - dstart)
+								    % dnw];
+								if (!dsaid) {
+									fprintf(stderr,
+									    "[decay] reading the decay data from window %ld (%d windows)\n",
+									    g, dnw);
+									dsaid = 1;
+								}
+							}
+							if (text_dataset_window_mask(src,
+							    wi,
 							    &pk.ids[j * ds->window],
 							    pk.mask ? &pk.mask[j
 							    * ds->window] : NULL,

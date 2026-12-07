@@ -83,6 +83,14 @@ int	lm_eval_window(int i, int k, int nw);
 void	lm_train_set_shuffle_seed(unsigned int seed);
 /* Fill order[0..nw) with the window order of absolute epoch epoch_num. */
 void	lm_train_epoch_order(int *order, int nw, int epoch_num);
+/*
+** WSD decay data: once the run is past the decay start of the token budget,
+** each window is read from this dataset instead, in one fixed shuffled order
+** (wrapping if it runs out). The window and token counts stay those of the
+** main dataset, so saves, resume, evals and the budget are unchanged, and the
+** decay window read follows from the position alone. NULL turns it off.
+*/
+void	lm_train_set_decay_data(const text_dataset *ds);
 /* R9/S11: block activation checkpointing (recompute in bwd). */
 void	lm_train_set_act_checkpoint(int on);
 void	lm_train_set_act_checkpoint_blocks(int n);

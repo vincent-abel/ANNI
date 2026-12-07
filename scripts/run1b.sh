@@ -32,6 +32,10 @@ ANNI=${ANNI:-./anni}
 VOCAB=${VOCAB:-$DATA_DIR/mix100k.vocab}
 TRAIN=${TRAIN:-$DATA_DIR/docs/mix100k_train_ids.bin}
 VAL=${VAL:-$DATA_DIR/docs/mix100k_val_ids.bin}
+# The high-quality mix the WSD decay reads (scripts/fetch_decay.py, then
+# scripts/build_decay.sh); empty for none. It needs an ./anni with
+# --decay-data: an older one ignores the option.
+DECAY=${DECAY-$DATA_DIR/docs/decay100k_train_ids.bin}
 WINDOW=${WINDOW:-1024}
 # Batch 1 takes the single-sequence path, which runs attention on the host
 # beyond T = 256: keep B >= 2 (131,072 tokens per step either way).
@@ -59,6 +63,7 @@ if [ "${1:-}" = "--validate" ] || [ "${RUN1B_VALIDATE:-}" = 1 ]; then
 	# table): about 73k tokens/s in FP8, so 150M tokens is about 35 min.
 	# The same data as the full run unless VAL_TRAIN names another file.
 	TRAIN=${VAL_TRAIN:-$TRAIN}
+	DECAY=${VAL_DECAY:-}
 	SHAPE="--d-model 768 --heads 6 --d-ff 2048 --blocks 12"
 	BATCH=2
 	ACCUM=16
@@ -86,9 +91,13 @@ need_free_gpu() {
 
 # train START OUT: the pretraining command.
 train() {
+	local decay=()
+	if [ -n "$DECAY" ] && [ -s "$DECAY" ]; then
+		decay=(--decay-data "$DECAY")
+	fi
 	ANN_GNORM_EVERY=50 "$ANNI" lm train $1 --out "$2" $SHAPE \
 	    --arch modern --z-loss 1e-4 --muon --bf16-master \
-	    --data "$TRAIN" --val-data "$VAL" \
+	    --data "$TRAIN" --val-data "$VAL" "${decay[@]}" \
 	    --tokenizer bpe --vocab "$VOCAB" --tied \
 	    --window "$WINDOW" --stride "$WINDOW" --batch "$BATCH" \
 	    --grad-accum "$ACCUM" \
@@ -114,7 +123,7 @@ if [ "${1:-}" = "--check" ]; then
 	nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 2 \
 	    > "$LOGS/check_vram.log" &
 	smi=$!
-	timeout "$CHECK_SECONDS" bash -c "$(declare -f train); $(declare -p ANNI SHAPE TRAIN VAL VOCAB WINDOW BATCH ACCUM CKPT_BLOCKS WARMUP BUDGET EVAL_EVERY EXTRA SAMPLE_MINUTES); \
+	timeout "$CHECK_SECONDS" bash -c "$(declare -f train); $(declare -p ANNI SHAPE TRAIN VAL DECAY VOCAB WINDOW BATCH ACCUM CKPT_BLOCKS WARMUP BUDGET EVAL_EVERY EXTRA SAMPLE_MINUTES); \
 	    train --force models/run1b-check.bin" > "$LOGS/check.log" 2>&1 || true
 	kill "$smi"
 	rm -f models/run1b-check.bin models/run1b-check.bin.manifest.json models/run1b-check.bin.samples.jsonl
@@ -132,7 +141,7 @@ if [ "${1:-}" != "--inside" ]; then
 	# A tmux server started earlier keeps its own environment: pass the
 	# overrides on the command line, or the session falls back to defaults.
 	pass=""
-	for v in RUN1B_VALIDATE ANNI DATA_DIR VOCAB TRAIN VAL VAL_TRAIN VAL_TOKENS \
+	for v in RUN1B_VALIDATE ANNI DATA_DIR VOCAB TRAIN VAL DECAY VAL_TRAIN VAL_DECAY VAL_TOKENS \
 	    WINDOW BATCH ACCUM CKPT_BLOCKS BUDGET EXTRA CHECK_SECONDS SAMPLE_MINUTES; do
 		[ -n "${!v+x}" ] && pass+=" $v=$(printf %q "${!v}")"
 	done
@@ -143,6 +152,11 @@ if [ "${1:-}" != "--inside" ]; then
 fi
 
 log "pretrain -> $LOGS/pretrain.log"
+if [ -n "$DECAY" ] && [ ! -s "$DECAY" ]; then
+	log "no decay data at $DECAY: the decay reads the main mix"
+elif [ -n "$DECAY" ]; then
+	log "the decay reads $DECAY"
+fi
 set +e
 pretrain >> "$LOGS/pretrain.log" 2>&1
 rc=$?

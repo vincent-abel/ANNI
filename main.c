@@ -241,6 +241,8 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 	text_split sp;
 	text_dataset *val_ds;
 	const char *val_data;
+	text_dataset *decay_ds;
+	const char *decay_data;
 	text_stream *tstream;
 	text_stream *vstream;
 	double val_nll;
@@ -303,6 +305,7 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 	split_seed = atoi(arg_value(argc, argv, "--split-seed", "1"));
 	stream = arg_flag(argc, argv, NULL, "--stream");
 	val_data = arg_value(argc, argv, "--val-data", NULL);
+	decay_data = arg_value(argc, argv, "--decay-data", NULL);
 	shuffle_buf = atoi(arg_value(argc, argv, "--shuffle-buf", "1024"));
 	stride = atoi(arg_value(argc, argv, "--stride", "0"));
 	if (epochs <= 0)
@@ -421,6 +424,12 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 		    "need the corpus loader (not --stream)\n");
 		return 1;
 	}
+	if (decay_data && (stream || val_frac > 0.0 || token_budget <= 0
+	    || !lm_train_sched_wsd())) {
+		fprintf(stderr, "lm train: --decay-data needs --data ids, "
+		    "--lr-schedule wsd and --token-budget\n");
+		return 1;
+	}
 	if (lr <= 0.0)
 		lr = 0.001;
 	if (window < 2)
@@ -462,6 +471,7 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 	opt = NULL;
 	tok = NULL;
 	val_ds = NULL;
+	decay_ds = NULL;
 	tstream = NULL;
 	vstream = NULL;
 	ds = NULL;
@@ -670,10 +680,24 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 			eval_set_bytes(val_ds, model, eval_windows);
 		}
 	}
+	/* --decay-data: what the WSD decay reads instead of --data. */
+	if (ds && decay_data) {
+		if (!(decay_ds = text_dataset_load_tok(decay_data, window,
+		    model->bpe))) {
+			fprintf(stderr, "lm train: cannot load --decay-data %s\n",
+			    decay_data);
+			text_dataset_free(&ds);
+		} else {
+			if (stride > 0)
+				text_dataset_set_stride(decay_ds, stride);
+			lm_train_set_decay_data(decay_ds);
+		}
+	}
 	if (!model || !opt || (stream ? !tstream : !ds)) {
 		lm_free(&model);
 		text_dataset_free(&ds);
 		text_dataset_free(&val_ds);
+		text_dataset_free(&decay_ds);
 		text_stream_free(&tstream);
 		text_stream_free(&vstream);
 		lm_adam_free(&opt);
@@ -765,6 +789,8 @@ static int run_lm_train_core(int argc, char **argv, int use_tower)
 			lm_free(&model);
 			text_dataset_free(&ds);
 			text_dataset_free(&val_ds);
+			lm_train_set_decay_data(NULL);
+			text_dataset_free(&decay_ds);
 			lm_adam_free(&opt);
 			return 1;
 		}
@@ -849,6 +875,8 @@ done:
 	lm_free(&model);
 	text_dataset_free(&ds);
 	text_dataset_free(&val_ds);
+	lm_train_set_decay_data(NULL);
+	text_dataset_free(&decay_ds);
 	text_stream_free(&tstream);
 	text_stream_free(&vstream);
 	return rc;
@@ -1721,6 +1749,7 @@ int main(int argc, char *argv[])
 		printf("                 [--sample-minutes M] [--sample-prompts \"A|B\"] [--sample-tokens N]\n");
 		printf("                 [--token-budget N] [--lr-schedule wsd|cosine|linear|none]\n");
 		printf("                 [--lr-warmup STEPS] [--decay-frac F] [--lr-min LR]\n");
+		printf("                 [--decay-data IDS.bin]   (wsd: read during the decay)\n");
 		printf("                 (wsd: warmup, constant, linear decay to --lr-min over\n");
 		printf("                 the last F (0.15) of the budget; from tokens, so a\n");
 		printf("                 resume keeps it; the run stops at the budget)\n");
