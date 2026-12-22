@@ -1,6 +1,7 @@
 /*
 **	Ncurses AnnI chat window
 */
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,17 +37,62 @@ typedef struct	chat_ui {
 	char		status[96];
 } chat_ui;
 
+/* A UTF-8 continuation byte adds no column. */
+static int utf8_cont(char c)
+{
+	return ((unsigned char)c & 0xC0) == 0x80;
+}
+
+static int utf8_cols(const char *s)
+{
+	int n;
+
+	for (n = 0; *s; s++)
+		n += !utf8_cont(*s);
+	return n;
+}
+
+/*
+** Bytes of p that fit on one line of width columns, cut at the last space
+** when a word would be split. *skip is set to what follows the cut and is
+** not shown: the newline or the space.
+*/
+static int wrap_len(const char *p, int width, int *skip)
+{
+	int n;
+	int col;
+	int space;
+
+	col = 0;
+	space = 0;
+	*skip = 0;
+	for (n = 0; p[n] && p[n] != '\n'; n++) {
+		if (!utf8_cont(p[n]) && col++ >= width)
+			break;
+		if (n >= CHAT_LINE_MAX - 4 && !utf8_cont(p[n]))
+			break;
+		if (p[n] == ' ')
+			space = n;
+	}
+	if (p[n] == '\n' || p[n] == ' ') {
+		*skip = 1;
+	} else if (p[n] && space > 0) {
+		n = space;
+		*skip = 1;
+	}
+	return n;
+}
+
 static void ui_push_line(chat_ui *ui, const char *text, int is_user, int cols)
 {
 	const char *p;
 	int width;
+	int skip;
 	int n;
 
 	if (!ui || !text || cols < 8)
 		return;
 	width = cols - 2;
-	if (width > CHAT_LINE_MAX - 1)
-		width = CHAT_LINE_MAX - 1;
 	p = text;
 	while (*p) {
 		if (ui->n_lines >= CHAT_LINES_MAX) {
@@ -54,16 +100,12 @@ static void ui_push_line(chat_ui *ui, const char *text, int is_user, int cols)
 			    (size_t)(CHAT_LINES_MAX - 1) * sizeof(chat_line));
 			ui->n_lines = CHAT_LINES_MAX - 1;
 		}
-		n = 0;
-		while (p[n] && p[n] != '\n' && n < width)
-			n++;
+		n = wrap_len(p, width, &skip);
 		memcpy(ui->lines[ui->n_lines].text, p, (size_t)n);
 		ui->lines[ui->n_lines].text[n] = '\0';
 		ui->lines[ui->n_lines].is_user = is_user;
 		ui->n_lines++;
-		p += n;
-		if (*p == '\n')
-			p++;
+		p += n + skip;
 	}
 	ui->scroll = 0;
 }
@@ -81,6 +123,7 @@ static void chat_draw(chat_ui *ui)
 	int max_scroll;
 	int ctx;
 	const char *path;
+	const char *comp;
 
 	getmaxyx(stdscr, rows, cols);
 	if (rows < 8 || cols < 20)
@@ -123,16 +166,22 @@ static void chat_draw(chat_ui *ui)
 			attron(A_BOLD);
 		else if (ui->lines[i].is_user == 2)
 			attron(A_DIM);
-		mvprintw(y, 0, "%.*s", cols - 1, ui->lines[i].text);
+		mvaddnstr(y, 0, ui->lines[i].text, -1);
 		attroff(A_BOLD);
 		attroff(A_DIM);
 	}
 
 	mvhline(rows - 2, 0, ACS_HLINE, cols);
-	mvprintw(rows - 2, 0, "> %.*s", cols - 3, ui->comp);
+	/* A long message shows its end, where the cursor is. */
+	comp = ui->comp;
+	for (i = utf8_cols(comp) - (cols - 4); i > 0; i--)
+		do
+			comp++;
+		while (utf8_cont(*comp));
+	mvprintw(rows - 2, 0, "> %s", comp);
 	mvprintw(rows - 1, 0,
 	    "Enter send  PgUp/PgDn scroll  Esc clear/quit  Ctrl-L redraw");
-	move(rows - 2, 2 + ui->comp_len);
+	move(rows - 2, 2 + utf8_cols(comp));
 	refresh();
 }
 
@@ -184,6 +233,7 @@ int chat_ui_run(const chat_ui_cfg *cfg)
 	lm_info_from_model(&ui.info, cfg->model_path ? cfg->model_path : "",
 	    cfg->model, NULL, 0, 0);
 
+	setlocale(LC_CTYPE, "");	/* UTF-8 on screen; numbers keep the C locale */
 	initscr();
 	cbreak();
 	noecho();
@@ -233,17 +283,21 @@ int chat_ui_run(const chat_ui_cfg *cfg)
 			continue;
 		}
 		if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
-			if (ui.comp_len > 0) {
+			while (ui.comp_len > 0
+			    && utf8_cont(ui.comp[ui.comp_len - 1]))
 				ui.comp_len--;
-				ui.comp[ui.comp_len] = '\0';
-			}
+			if (ui.comp_len > 0)
+				ui.comp_len--;
+			ui.comp[ui.comp_len] = '\0';
 			continue;
 		}
 		if (ch == '\n' || ch == KEY_ENTER || ch == '\r') {
 			chat_send(&ui, cols);
 			continue;
 		}
-		if (ch >= 32 && ch < 127 && ui.comp_len < CHAT_COMP_N - 1) {
+		/* getch() returns UTF-8 letters one byte at a time. */
+		if (ch >= 32 && ch < 256 && ch != 127
+		    && ui.comp_len < CHAT_COMP_N - 1) {
 			ui.comp[ui.comp_len++] = (char)ch;
 			ui.comp[ui.comp_len] = '\0';
 		}

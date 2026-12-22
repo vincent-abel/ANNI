@@ -176,7 +176,7 @@
 
 #### Milestones beyond Target
 
-Full code checklists live in the root [`../README.md`](../README.md): **Capable local LLM (C1–C14)** and **Toward ChatGPT-class** (`ARCH*` / `TOK*` / `DAT*` / `DIST*` / `ALN*` / `EV*` / `SRV*` / `OPS*`). Research notes for those land here as each track starts.
+Full code checklists live in the [roadmap](roadmap.md): **Capable local LLM (C1–C14)** and **Toward ChatGPT-class** (`ARCH*` / `TOK*` / `DAT*` / `DIST*` / `ALN*` / `EV*` / `SRV*` / `OPS*`). Research notes for those land here as each track starts.
 
 ---
 

@@ -9,14 +9,16 @@ OPENMP ?= -fopenmp
 # ARCH may add -mavx2 / -mavx512f when the host supports it.
 ARCH ?=
 # Ncurses control tower: enabled when headers are present.
+# The wide library shows accents; the plain one is the fallback.
 NCURSES_CFLAGS=
 NCURSES_LIBS=
+NCURSES_LIB:=$(shell echo 'int main(void){return 0;}' | $(CC) -x c - -lncursesw -o /dev/null 2>/dev/null && echo -lncursesw || echo -lncurses)
 ifneq ($(wildcard /usr/include/ncurses.h),)
 NCURSES_CFLAGS=-DANN_NCURSES
-NCURSES_LIBS=-lncurses
+NCURSES_LIBS=$(NCURSES_LIB)
 else ifneq ($(wildcard /usr/include/ncurses/curses.h),)
 NCURSES_CFLAGS=-DANN_NCURSES -I/usr/include/ncurses
-NCURSES_LIBS=-lncurses
+NCURSES_LIBS=$(NCURSES_LIB)
 endif
 BUILD_FLAGS=$(strip $(OPT) $(OPENMP) $(ARCH) $(NCURSES_CFLAGS))
 CFLAGS=-W -Wall -ansi -pedantic -std=c99 $(OPT) $(OPENMP) $(ARCH) $(INCLUDES) $(NCURSES_CFLAGS) -DANN_BUILD_FLAGS='"$(BUILD_FLAGS)"'
@@ -170,20 +172,24 @@ cuda-autotrain: $(filter-out $(OBJDIR)/gpu_stub.o,$(LIB_OBJ)) $(CUDA_OBJ) autotr
 
 # Optional CUDA build: replaces gpu_stub.o with gpu_cuda.o (requires nvcc).
 # ANN_CUBLAS=1 (default) links cuBLAS for GEMM; set ANN_CUBLAS=0 for teaching kernels only.
-# Prefer CUDA 13.x then 12.8 so Blackwell gets sm_120 + Lt/FP8.
+# Toolkit: /usr/local first (CUDA 13.x, then the default one), then an unpacked
+# copy in $HOME. Override with `make cuda CUDA_HOME=/path/to/cuda`.
 ANN_CUBLAS ?= 1
 CUDA_HOME ?= $(firstword \
+	$(wildcard /usr/local/cuda-13*) \
+	$(wildcard /usr/local/cuda) \
 	$(wildcard $(HOME)/cuda13/usr/local/cuda-13*) \
 	$(wildcard $(HOME)/cuda13/usr/local/cuda) \
-	$(wildcard $(HOME)/cuda12/usr/local/cuda-12.8) \
-	$(wildcard /usr/local/cuda-13*) \
-	$(wildcard /usr/local/cuda))
+	$(wildcard $(HOME)/cuda12/usr/local/cuda-12.8))
 ifneq ($(wildcard $(CUDA_HOME)/bin/nvcc),)
 NVCC := $(CUDA_HOME)/bin/nvcc
 CUDA_INC := -I$(CUDA_HOME)/include
 CUDA_LDFLAGS := -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64
-# RTX 50-class (sm_120) when the toolkit lists it; else let nvcc pick.
-CUDA_ARCH_FLAG := $(shell $(NVCC) --list-gpu-arch 2>/dev/null | grep -q compute_120 && echo -arch=sm_120)
+# Build for the oldest card in this machine (12.0 -> sm_120, 8.9 -> sm_89), if
+# the toolkit knows it; else let nvcc pick. Override: `make cuda GPU_CAP=8.9`.
+GPU_CAP ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sort -V | head -1)
+GPU_SM := $(subst .,,$(GPU_CAP))
+CUDA_ARCH_FLAG := $(if $(GPU_SM),$(shell $(NVCC) --list-gpu-arch 2>/dev/null | grep -qx compute_$(GPU_SM) && echo -arch=sm_$(GPU_SM)))
 else
 CUDA_INC :=
 CUDA_LDFLAGS :=

@@ -43,7 +43,7 @@ Trim a prefix of \(H\) until \(\mathrm{encode}(H) \le L_{\max} - N_{\mathrm{new}
 - [`cli/chat_session.c`](../cli/chat_session.c) — history + generate
 - [`cli/chat_ui.c`](../cli/chat_ui.c) — ncurses UI
 - [`main.c`](../main.c) — `./anni chat` dispatch
-- Roadmap: **CHAT1** / **CHAT2** / **CHAT3** in [`../README.md`](../README.md)
+- Roadmap: **CHAT1** / **CHAT2** / **CHAT3** in [`roadmap.md`](roadmap.md)
 
 ## Tiny worked example
 

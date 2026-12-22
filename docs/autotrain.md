@@ -33,7 +33,7 @@ Phase 1 (AT1–AT6) maps environment \(\mathcal{E}\) (VRAM free, data path) to a
 ## How it shows up in this repo
 
 - [`autotrain.c`](../autotrain.c), `make autotrain` / `make cuda-autotrain` — **AT1–AT9**
-- Roadmap checklist: **AT1–AT9** in [`../README.md`](../README.md) under **Autotrain**
+- Roadmap checklist: **AT1–AT9** in [`roadmap.md`](roadmap.md) under **Autotrain**
 - Reuses [`lang/lm_train.h`](../lang/lm_train.h), [`lang/bpe.h`](../lang/bpe.h), [`scripts/fetch_wiki.sh`](../scripts/fetch_wiki.sh)
 
 | Id | Behavior |
