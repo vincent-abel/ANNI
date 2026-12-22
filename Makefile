@@ -229,6 +229,10 @@ $(LATENT_OBJDIR)/%.o: %.c | $(LATENT_OBJDIR)
 anni-probe: latent/probe.c latent/npy.c latent/npy.h $(LATENT_LIB_OBJ)
 	$(CC) $(LATENT_FLAGS) -o $@ latent/probe.c latent/npy.c $(LATENT_LIB_OBJ) $(LDFLAGS)
 
+# Same program on the GPU, for models the CPU is too slow for.
+anni-probe-cuda: latent/probe.c latent/npy.c latent/npy.h $(filter-out $(OBJDIR)/gpu_stub.o,$(LIB_OBJ)) $(CUDA_OBJ)
+	$(CC) $(LATENT_FLAGS) -o $@ latent/probe.c latent/npy.c 	    $(filter-out $(OBJDIR)/gpu_stub.o,$(LIB_OBJ)) $(CUDA_OBJ) $(LDFLAGS) $(CUDA_LIBS) -lstdc++
+
 IMGUI_DIR=latent/third_party/cimgui
 IMGUI_SRC=$(IMGUI_DIR)/cimgui.cpp $(IMGUI_DIR)/cimgui_impl.cpp $(IMGUI_DIR)/imgui/imgui.cpp \
     $(IMGUI_DIR)/imgui/imgui_draw.cpp $(IMGUI_DIR)/imgui/imgui_demo.cpp $(IMGUI_DIR)/imgui/imgui_tables.cpp \

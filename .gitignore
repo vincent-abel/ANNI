@@ -82,6 +82,7 @@ build/
 # latent space viewer
 objects-latent/
 anni-probe
+anni-probe-cuda
 anni-latent
 latent/third_party/
 models/latent/

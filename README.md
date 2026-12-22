@@ -76,7 +76,7 @@ ANNI comes with a 3D viewer of what a model holds in its layers.
 
 ![The latent viewer: points start mixed, then separate into three groups, layer after layer](docs/latent.webp)
 
-Each point is one token of real text, inside the 555M model early in its training. In the first layer, English, French and code are tangled together. Layer after layer they drift apart, although nobody ever told the model which was which. The map squeezes 1,536 dimensions into three, so read the groups, not the exact distances.
+Each point is one token of real text, inside the 1B model after 3.4B tokens of training. In the first layer, English, French and code are tangled together. By the last one they form three groups, although nobody ever told the model which was which. Most of the sorting happens in the last third of the layers. The map squeezes 1,536 dimensions into three, so read the groups, not the exact distances.
 
 To explore the vocabulary of the model you downloaded (needs `libglfw3-dev`):
 

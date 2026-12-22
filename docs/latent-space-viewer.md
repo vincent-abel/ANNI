@@ -42,6 +42,8 @@ make latent
 ./anni-latent models/latent/0.653g --compare models/latent/1.2g --scene text
 ```
 
+The probe runs on the CPU, which takes about an hour for the 1B model. `make anni-probe-cuda` builds the same program for the GPU, which does it in a few minutes and gives the same numbers, up to rounding.
+
 `make latent` fetches cimgui through `scripts/latent_deps.sh` and needs `libglfw3-dev`.
 
 Left drag orbits, right drag looks, the wheel zooms, W A S D Q E fly. A click selects a point and draws its neighbours, a double click flies to it. `--shot FILE.ppm` renders one frame and quits, which also works without a screen under `xvfb-run` with software GL.
@@ -52,3 +54,14 @@ Left drag orbits, right drag looks, the wheel zooms, W A S D Q E fly. A click se
 - Text points are a sample of the validation files, not the corpus.
 - The first opening of a dump is slow: the full-space graph of the token table is about 1.5e13 multiply-adds on the CPU, 10 minutes on 3 threads next to a training run. The 15 text layers take about as long.
 - Layouts are scaled by the median radius, so a few strays may sit far outside the cloud.
+
+## Measured: how text types separate
+
+Share of a point's 15 nearest neighbours, by cosine in the full space, that come from the same type of text (English, French or code). 3,000 points, neighbours from the same 256-token window left out; chance is about 33%.
+
+| Model | First layer | Middle | Last |
+| --- | --- | --- | --- |
+| 555M, at 0.65B tokens | 41% | 75% | 96% |
+| 1B, at 3.4B tokens | 55% | 70% | 93% |
+
+Both sort the text mostly in their last third. The two models differ in architecture and training, so the gap between them does not say which one is better.

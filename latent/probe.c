@@ -229,12 +229,19 @@ static int dump_states(lm *model, source *src, int n_src, long positions,
 		memcpy(ids, s->ids + at, sizeof(ids));
 		if (lm_forward_cache(model, ids, WINDOW, c) != 0)
 			return -1;
+		/* A CUDA build leaves the activations on the device. */
+		for (i = 0; i < LM_N_BLOCKS; i++)
+			if (mat_pull_host(c->trc->bc[i].x_in) != 0)
+				return -1;
+		if (mat_pull_host(c->hidden) != 0)
+			return -1;
 		for (i = 0; i < LM_N_BLOCKS; i++)
 			write_states(states, c->trc->bc[i].x_in, i, n_points,
 			    w * WINDOW, WINDOW);
 		write_states(states, c->hidden, LM_N_BLOCKS, n_points, w * WINDOW,
 		    WINDOW);
-		if (mat_mul(logits, c->hidden, model->w_head) != 0)
+		if (mat_mul(logits, c->hidden, model->w_head) != 0
+		    || mat_pull_host(logits) != 0)
 			return -1;
 		for (i = 0; i < WINDOW; i++)
 			write_point(points, model, c, logits->data
