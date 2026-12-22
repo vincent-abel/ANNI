@@ -46,6 +46,8 @@ Without a GPU, `make` builds a CPU version. It runs the tests and the small exam
 
 ## Train your own
 
+This model is too small to be useful. The point is to watch random weights learn to write, on your own machine, with nothing hidden.
+
 This fetches 50 MB of Simple English Wikipedia, builds a vocabulary and trains a small model from random weights. The training takes about two minutes on an RTX 5070 Ti.
 
 ```bash
@@ -67,6 +69,24 @@ The province of Macservo was divided into four districts.
 ```
 
 To start smaller, `./anni xor` trains a tiny network on the XOR function, on the CPU. For the large runs, see [the training notes](docs/README.md) and `scripts/talk170m_run.sh`.
+
+## Look inside
+
+ANNI comes with a 3D viewer of what a model holds in its layers.
+
+![The latent viewer: points start mixed, then separate into three groups, layer after layer](docs/latent.webp)
+
+Each point is one token of real text, inside the 555M model early in its training. In the first layer, English, French and code are tangled together. Layer after layer they drift apart, although nobody ever told the model which was which. The map squeezes 1,536 dimensions into three, so read the groups, not the exact distances.
+
+To explore the vocabulary of the model you downloaded (needs `libglfw3-dev`):
+
+```bash
+make latent
+./anni-probe --model models/anni-185m-chat.bin --out models/latent-185m
+./anni-latent models/latent-185m    # about a minute the first time
+```
+
+Drag to turn, scroll to zoom, click a token to see its nearest neighbours. To follow text through the layers, as above, see [the viewer's notes](docs/latent-space-viewer.md).
 
 ## The models so far
 
@@ -97,7 +117,7 @@ Both are preprints, not peer reviewed.
 | `num/` | Vectors, matrices, tensors, and the CUDA kernels |
 | `lang/` | Tokenizer, attention, Transformer blocks, training, generation |
 | `cli/` | The chat and the training screen |
-| `latent/` | A 3D viewer for the inside of a model |
+| `latent/` | The 3D viewer |
 | `docs/` | One note per building block, with the maths and the pitfalls |
 | `qbench/`, `taskbench/` | The two test sets |
 
